@@ -1,20 +1,27 @@
 #!/usr/bin/env python3
-"""Loopback integration test for build/sender using an ephemeral localhost TCP server."""
+"""Loopback integration tests for build/sender in BOTH USB (TCP PCM) and Wi-Fi (UDP Opus + DTX) modes."""
 
+import math
 import os
 import socket
 import struct
 import subprocess
 import sys
 import threading
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SENDER = os.path.join(ROOT, "build", "sender")
 
-MAGIC = 0x5041
-HEADER_BYTES = 12
-PCM_BYTES = 1920
-FRAME_COUNT = 200
+MAGIC = 0x5042
+VERSION = 2
+FLAG_OPUS = 0x01
+FLAG_KEEPALIVE = 0x02
+FLAG_SILENCE_START = 0x04
+HEADER_BYTES = 16
+HEADER_FMT = "<HBBIIHH"
+PCM_10MS = 1920
+PCM_20MS = 3840
 
 
 def recv_exact(conn: socket.socket, n: int) -> bytes:
@@ -29,13 +36,10 @@ def recv_exact(conn: socket.socket, n: int) -> bytes:
     return b"".join(chunks)
 
 
-def main() -> int:
-    if not os.path.isfile(SENDER):
-        print(f"error: missing {SENDER}; run ./scripts/build.sh first", file=sys.stderr)
-        return 1
-
-    pcm_stream = bytes(((i * 37 + (i >> 8) * 13) & 0xFF) for i in range(FRAME_COUNT * PCM_BYTES))
-    received_frames = []
+def test_usb_tcp() -> None:
+    frame_count = 200
+    pcm_stream = bytes(((i * 37 + (i >> 8) * 13) & 0xFF) for i in range(frame_count * PCM_10MS))
+    frames = []
     errors = []
 
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -45,7 +49,7 @@ def main() -> int:
     srv.settimeout(10.0)
     port = srv.getsockname()[1]
 
-    def server_worker() -> None:
+    def worker() -> None:
         try:
             conn, _ = srv.accept()
             conn.settimeout(10.0)
@@ -54,63 +58,170 @@ def main() -> int:
                     hdr = recv_exact(conn, HEADER_BYTES)
                     if not hdr:
                         break
-                    if len(hdr) != HEADER_BYTES:
-                        errors.append(f"truncated header: {len(hdr)} bytes")
+                    magic, ver, flags, seq, ts_us, plen, sframes = struct.unpack(HEADER_FMT, hdr)
+                    payload = recv_exact(conn, plen)
+                    if len(payload) != plen:
+                        errors.append(f"truncated payload at seq={seq}")
                         break
-                    magic, seq, ts_us, payload_len = struct.unpack("<HIIH", hdr)
-                    payload = recv_exact(conn, payload_len)
-                    if len(payload) != payload_len:
-                        errors.append(f"truncated payload at seq={seq}: {len(payload)}/{payload_len}")
-                        break
-                    received_frames.append((magic, seq, ts_us, payload_len, payload))
-        except Exception as exc:  # pragma: no cover
-            errors.append(f"server exception: {exc}")
+                    frames.append((magic, ver, flags, seq, ts_us, plen, sframes, payload))
+        except Exception as exc:
+            errors.append(str(exc))
         finally:
             srv.close()
 
-    thread = threading.Thread(target=server_worker, daemon=True)
-    thread.start()
+    t = threading.Thread(target=worker, daemon=True)
+    t.start()
 
     proc = subprocess.run(
-        [SENDER, "-H", "127.0.0.1", "-p", str(port), "-q"],
+        [SENDER, "-m", "usb", "-H", "127.0.0.1", "-p", str(port), "-q"],
         input=pcm_stream,
         capture_output=True,
         timeout=15,
     )
-    thread.join(timeout=10)
+    t.join(timeout=10)
 
-    if proc.returncode != 0:
-        print(f"error: sender exited {proc.returncode}: {proc.stderr.decode(errors='replace')}", file=sys.stderr)
-        return 1
-    if errors:
-        for e in errors:
-            print(f"error: {e}", file=sys.stderr)
-        return 1
-    if len(received_frames) != FRAME_COUNT:
-        print(f"error: expected {FRAME_COUNT} frames, got {len(received_frames)}", file=sys.stderr)
-        return 1
+    assert proc.returncode == 0, f"usb sender rc={proc.returncode}: {proc.stderr.decode()}"
+    assert not errors, f"usb server errors: {errors}"
+    assert len(frames) == frame_count, f"expected {frame_count} frames, got {len(frames)}"
 
     prev_ts = -1
-    for idx, (magic, seq, ts_us, payload_len, payload) in enumerate(received_frames):
-        if magic != MAGIC:
-            print(f"error: frame {idx} bad magic 0x{magic:04x}", file=sys.stderr)
-            return 1
-        if seq != idx:
-            print(f"error: frame {idx} expected seq={idx}, got {seq}", file=sys.stderr)
-            return 1
-        if payload_len != PCM_BYTES:
-            print(f"error: frame {idx} expected len={PCM_BYTES}, got {payload_len}", file=sys.stderr)
-            return 1
-        if ts_us < prev_ts:
-            print(f"error: frame {idx} non-monotonic timestamp {ts_us} < {prev_ts}", file=sys.stderr)
-            return 1
-        expected_payload = pcm_stream[idx * PCM_BYTES : (idx + 1) * PCM_BYTES]
-        if payload != expected_payload:
-            print(f"error: frame {idx} payload mismatch", file=sys.stderr)
-            return 1
+    for i, (magic, ver, flags, seq, ts_us, plen, sframes, payload) in enumerate(frames):
+        assert magic == MAGIC and ver == VERSION and flags == 0
+        assert seq == i, f"seq mismatch {seq} != {i}"
+        assert plen == PCM_10MS and sframes == 480
+        assert ts_us >= prev_ts
+        assert payload == pcm_stream[i * PCM_10MS : (i + 1) * PCM_10MS]
         prev_ts = ts_us
 
-    print(f"test_loopback: PASS ({FRAME_COUNT} frames, {FRAME_COUNT * PCM_BYTES} PCM bytes verified)")
+    print(f"test_loopback[usb]: PASS ({frame_count} frames, {frame_count * PCM_10MS} PCM bytes verified)")
+
+
+def find_free_udp_port() -> int:
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+def test_wifi_udp_opus_and_dtx() -> None:
+    port = find_free_udp_port()
+    proc = subprocess.Popen(
+        [SENDER, "-m", "wifi", "-H", "127.0.0.1", "-p", str(port), "-d", "0", "-q"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+
+    cli = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    cli.settimeout(0.5)
+
+    try:
+        # Wait until sender binds UDP socket and acknowledges PAB_SUB.
+        acked = False
+        for _ in range(30):
+            cli.sendto(b"PAB_SUB\n", ("127.0.0.1", port))
+            try:
+                data, _ = cli.recvfrom(128)
+                if data.startswith(b"PAB_ACK"):
+                    acked = True
+                    break
+            except socket.timeout:
+                time.sleep(0.05)
+        assert acked, "wifi sender did not reply with PAB_ACK"
+
+        opus_count = 0
+        silence_start_count = 0
+        keepalive_count = 0
+        expected_seq = None
+        stop_rx = threading.Event()
+        rx_errors = []
+
+        def receiver() -> None:
+            nonlocal opus_count, silence_start_count, keepalive_count, expected_seq
+            while not stop_rx.is_set():
+                try:
+                    pkt, _ = cli.recvfrom(4200)
+                except socket.timeout:
+                    continue
+                if len(pkt) < HEADER_BYTES:
+                    continue
+                magic, ver, flags, seq, _ts, plen, sframes = struct.unpack(HEADER_FMT, pkt[:HEADER_BYTES])
+                if magic != MAGIC or ver != VERSION:
+                    rx_errors.append(f"bad header magic=0x{magic:x} ver={ver}")
+                    continue
+                if expected_seq is not None and seq != expected_seq:
+                    rx_errors.append(f"seq gap {seq} != {expected_seq}")
+                expected_seq = (seq + 1) & 0xFFFFFFFF
+                if flags & FLAG_SILENCE_START:
+                    silence_start_count += 1
+                    if plen != 0:
+                        rx_errors.append("silence_start expected len=0")
+                elif flags & FLAG_KEEPALIVE:
+                    keepalive_count += 1
+                    if plen != 0:
+                        rx_errors.append("keepalive expected len=0")
+                elif flags & FLAG_OPUS:
+                    if plen <= 0 or HEADER_BYTES + plen != len(pkt) or sframes != 960:
+                        rx_errors.append(f"bad opus frame plen={plen} pkt={len(pkt)} sframes={sframes}")
+                    else:
+                        opus_count += 1
+
+        rx_thread = threading.Thread(target=receiver, daemon=True)
+        rx_thread.start()
+
+        # Generate 1 x 20ms 440Hz stereo sine frame.
+        sr = 48000
+        sine_frame = bytearray(PCM_20MS)
+        for i in range(960):
+            s = int(32767 * 0.25 * math.sin(2.0 * math.pi * 440.0 * i / sr))
+            struct.pack_into("<hh", sine_frame, i * 4, s, s)
+        silence_frame = bytes(PCM_20MS)
+
+        assert proc.stdin is not None
+        # 25 frames (0.5 s) of sine audio
+        for _ in range(25):
+            proc.stdin.write(sine_frame)
+            proc.stdin.flush()
+            time.sleep(0.01)
+
+        # 140 frames (~2.8 s worth of silence paced over ~2.8 s so keepalive fires cleanly)
+        for _ in range(140):
+            proc.stdin.write(silence_frame)
+            proc.stdin.flush()
+            time.sleep(0.02)
+
+        cli.sendto(b"PAB_BYE\n", ("127.0.0.1", port))
+        time.sleep(0.15)
+        stop_rx.set()
+        rx_thread.join(timeout=2)
+
+        proc.stdin.close()
+        rc = proc.wait(timeout=5)
+        stderr = proc.stderr.read().decode(errors="replace") if proc.stderr else ""
+        assert rc == 0, f"wifi sender rc={rc}: {stderr}"
+        assert not rx_errors, f"wifi rx errors: {rx_errors}"
+        assert opus_count >= 25, f"expected >=25 opus frames, got {opus_count}"
+        assert silence_start_count == 1, f"expected 1 SILENCE_START, got {silence_start_count}"
+        assert keepalive_count >= 1, f"expected >=1 KEEPALIVE, got {keepalive_count}"
+
+        print(
+            f"test_loopback[wifi]: PASS "
+            f"(opus={opus_count}, silence_start={silence_start_count}, keepalive={keepalive_count})"
+        )
+    finally:
+        cli.close()
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=3)
+
+
+def main() -> int:
+    if not os.path.isfile(SENDER):
+        print(f"error: missing {SENDER}; run ./scripts/build.sh first", file=sys.stderr)
+        return 1
+    test_usb_tcp()
+    test_wifi_udp_opus_and_dtx()
     return 0
 
 

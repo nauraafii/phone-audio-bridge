@@ -12,9 +12,13 @@ import java.io.InputStream;
 
 public final class Receiver {
     private static final String SOCKET_NAME = "phoneaudio";
-    private static final int MAGIC = 0x5041;
+    private static final int MAGIC = 0x5042;
+    private static final int VERSION = 2;
+    private static final int FLAG_KEEPALIVE = 0x02;
+    private static final int FLAG_SILENCE_START = 0x04;
+
     private static final int SAMPLE_RATE = 48000;
-    private static final int HEADER_BYTES = 12;
+    private static final int HEADER_BYTES = 16;
     private static final int PCM_BYTES = 1920; /* 10 ms * 48 kHz * 2 ch * 2 B */
     private static final int PACKET_BYTES = HEADER_BYTES + PCM_BYTES;
     private static final int MAX_PAYLOAD = 4096;
@@ -90,6 +94,7 @@ public final class Receiver {
 
             track = createAudioTrack();
             track.play();
+            boolean paused = false;
 
             byte[] header = new byte[HEADER_BYTES];
             byte[] payload = new byte[MAX_PAYLOAD];
@@ -100,16 +105,18 @@ public final class Receiver {
 
             while (readFully(in, header, HEADER_BYTES)) {
                 int magic = readU16Le(header, 0);
-                long seq = readU32Le(header, 2);
-                int payloadLen = readU16Le(header, 10);
+                int version = header[2] & 0xFF;
+                int flags = header[3] & 0xFF;
+                long seq = readU32Le(header, 4);
+                int payloadLen = readU16Le(header, 12);
 
-                if (magic != MAGIC || payloadLen <= 0 || payloadLen > MAX_PAYLOAD) {
+                if (magic != MAGIC || version != VERSION || payloadLen > MAX_PAYLOAD) {
                     System.err.println("receiver: invalid header magic=0x"
-                            + Integer.toHexString(magic) + " len=" + payloadLen);
+                            + Integer.toHexString(magic) + " v=" + version + " len=" + payloadLen);
                     break;
                 }
 
-                if (!readFully(in, payload, payloadLen)) {
+                if (payloadLen > 0 && !readFully(in, payload, payloadLen)) {
                     break;
                 }
 
@@ -117,6 +124,23 @@ public final class Receiver {
                     gaps++;
                 }
                 expectedSeq = (seq + 1L) & 0xFFFFFFFFL;
+
+                if ((flags & FLAG_SILENCE_START) != 0) {
+                    if (!paused) {
+                        track.pause();
+                        track.flush();
+                        paused = true;
+                    }
+                    continue;
+                }
+                if ((flags & FLAG_KEEPALIVE) != 0 || payloadLen == 0) {
+                    continue;
+                }
+
+                if (paused) {
+                    track.play();
+                    paused = false;
+                }
 
                 /* Drift guard: drop queued frames if socket backlog exceeds ~40 ms. */
                 if (in.available() > DRIFT_LIMIT_BYTES) {

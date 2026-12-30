@@ -12,6 +12,14 @@ public class AudioTrack {
         throw new UnsupportedOperationException("stub");
     }
 
+    public void pause() {
+        throw new UnsupportedOperationException("stub");
+    }
+
+    public void flush() {
+        throw new UnsupportedOperationException("stub");
+    }
+
     public int write(byte[] audioData, int offsetInBytes, int sizeInBytes) {
         throw new UnsupportedOperationException("stub");
     }
