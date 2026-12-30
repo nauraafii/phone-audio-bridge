@@ -34,6 +34,7 @@ import java.util.TreeMap;
 public final class AudioBridgeService extends Service {
     public static final String ACTION_START = "com.phoneaudio.app.START";
     public static final String ACTION_STOP = "com.phoneaudio.app.STOP";
+    public static final String ACTION_TOGGLE_MUTE = "com.phoneaudio.app.TOGGLE_MUTE";
     public static final String EXTRA_HOST = "host";
     public static final String EXTRA_PORT = "port";
     public static final String EXTRA_SMOOTH = "smooth";
@@ -63,6 +64,7 @@ public final class AudioBridgeService extends Service {
         public final boolean running;
         public final boolean connected;
         public final boolean idle;
+        public final boolean muted;
         public final String host;
         public final int port;
         public final boolean smooth;
@@ -72,12 +74,13 @@ public final class AudioBridgeService extends Service {
         public final double kbps;
         public final String error;
 
-        Status(boolean running, boolean connected, boolean idle, String host, int port,
-               boolean smooth, long rxFrames, long lostFrames, long droppedFrames,
-               double kbps, String error) {
+        Status(boolean running, boolean connected, boolean idle, boolean muted,
+               String host, int port, boolean smooth, long rxFrames, long lostFrames,
+               long droppedFrames, double kbps, String error) {
             this.running = running;
             this.connected = connected;
             this.idle = idle;
+            this.muted = muted;
             this.host = host;
             this.port = port;
             this.smooth = smooth;
@@ -90,13 +93,25 @@ public final class AudioBridgeService extends Service {
     }
 
     private static volatile Status sStatus = new Status(
-            false, false, false, "", 19850, false, 0, 0, 0, 0.0, "");
+            false, false, false, false, "", 19850, false, 0, 0, 0, 0.0, "");
+    private static volatile float sLevelL = 0f;
+    private static volatile float sLevelR = 0f;
 
     public static Status getSnapshot() {
         return sStatus;
     }
 
+    public static float getLevelL() {
+        return sLevelL;
+    }
+
+    public static float getLevelR() {
+        return sLevelR;
+    }
+
     private volatile boolean running = false;
+    private volatile boolean muted = false;
+    private volatile String lastNotifText = "";
     private Thread workerThread;
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
@@ -121,18 +136,40 @@ public final class AudioBridgeService extends Service {
             return START_NOT_STICKY;
         }
 
+        if (ACTION_TOGGLE_MUTE.equals(intent.getAction())) {
+            muted = !muted;
+            if (muted) {
+                sLevelL = 0f;
+                sLevelR = 0f;
+            }
+            Status prev = sStatus;
+            sStatus = new Status(prev.running, prev.connected, prev.idle, muted,
+                    prev.host, prev.port, prev.smooth, prev.rxFrames, prev.lostFrames,
+                    prev.droppedFrames, prev.kbps, prev.error);
+            if (prev.running) {
+                String label = muted ? ("Muted · " + prev.host)
+                        : prev.idle ? "Idle · silence"
+                        : prev.connected ? ("Streaming · " + prev.host + (prev.smooth ? " (Smooth)" : " (Low latency)"))
+                        : ("Waiting for " + prev.host);
+                updateNotification(label);
+            }
+            return START_NOT_STICKY;
+        }
+
         if (ACTION_START.equals(intent.getAction())) {
             String host = intent.getStringExtra(EXTRA_HOST);
             int port = intent.getIntExtra(EXTRA_PORT, 19850);
             boolean smooth = intent.getBooleanExtra(EXTRA_SMOOTH, false);
             if (host == null || host.trim().isEmpty()) {
-                sStatus = new Status(false, false, false, "", port, smooth, 0, 0, 0, 0.0, "Host IP empty");
+                sStatus = new Status(false, false, false, false, "", port, smooth, 0, 0, 0, 0.0, "Host IP empty");
                 stopSelf();
                 return START_NOT_STICKY;
             }
             host = host.trim();
 
-            Notification notif = buildNotification("Connecting to " + host + ":" + port);
+            String initLabel = "Connecting to " + host + ":" + port;
+            lastNotifText = initLabel;
+            Notification notif = buildNotification(initLabel);
             if (Build.VERSION.SDK_INT >= 29) {
                 startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
             } else {
@@ -184,8 +221,12 @@ public final class AudioBridgeService extends Service {
     }
 
     private void updateNotification(String text) {
+        if (text == null || text.equals(lastNotifText)) {
+            return;
+        }
         NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         if (nm != null && running) {
+            lastNotifText = text;
             nm.notify(NOTIF_ID, buildNotification(text));
         }
     }
@@ -237,14 +278,21 @@ public final class AudioBridgeService extends Service {
 
     private void startBridge(String host, int port, boolean smooth) {
         running = true;
+        muted = false;
+        sLevelL = 0f;
+        sLevelR = 0f;
         acquireLocks();
-        sStatus = new Status(true, false, false, host, port, smooth, 0, 0, 0, 0.0, "");
+        sStatus = new Status(true, false, false, false, host, port, smooth, 0, 0, 0, 0.0, "");
         workerThread = new Thread(new WorkerRunnable(this, host, port, smooth), "AudioBridgeWorker");
         workerThread.start();
     }
 
     private void stopBridge() {
         running = false;
+        muted = false;
+        lastNotifText = "";
+        sLevelL = 0f;
+        sLevelR = 0f;
         Thread t = workerThread;
         workerThread = null;
         if (t != null) {
@@ -258,9 +306,43 @@ public final class AudioBridgeService extends Service {
         releaseLocks();
         Status prev = sStatus;
         if (prev.running) {
-            sStatus = new Status(false, false, false, prev.host, prev.port, prev.smooth,
+            sStatus = new Status(false, false, false, false, prev.host, prev.port, prev.smooth,
                     prev.rxFrames, prev.lostFrames, prev.droppedFrames, 0.0, prev.error);
         }
+    }
+
+    private static float rmsToNormalized(double sumSq, int frames) {
+        if (frames <= 0 || sumSq <= 0.0) {
+            return 0f;
+        }
+        double rms = Math.sqrt(sumSq / frames) / 32768.0;
+        if (rms <= 1e-6) {
+            return 0f;
+        }
+        double db = 20.0 * Math.log10(rms);
+        float norm = (float) ((db + 60.0) / 60.0);
+        if (norm < 0f) return 0f;
+        if (norm > 1f) return 1f;
+        return norm;
+    }
+
+    private static void updateMeters(byte[] pcm, int length, boolean silence) {
+        if (silence || length < 4) {
+            sLevelL = 0f;
+            sLevelR = 0f;
+            return;
+        }
+        int frames = length / 4;
+        double sumL = 0.0;
+        double sumR = 0.0;
+        for (int i = 0; i + 3 < length; i += 4) {
+            short l = (short) ((pcm[i] & 0xFF) | ((pcm[i + 1] & 0xFF) << 8));
+            short r = (short) ((pcm[i + 2] & 0xFF) | ((pcm[i + 3] & 0xFF) << 8));
+            sumL += (double) l * (double) l;
+            sumR += (double) r * (double) r;
+        }
+        sLevelL = rmsToNormalized(sumL, frames);
+        sLevelR = rmsToNormalized(sumR, frames);
     }
 
     private static int readU16Le(byte[] b, int off) {
@@ -349,6 +431,7 @@ public final class AudioBridgeService extends Service {
         boolean connected = false;
         boolean idle = false;
         boolean paused = false;
+        boolean localMuted = false;
         boolean primed = false;
         double kbps = 0.0;
         String error = "";
@@ -364,6 +447,7 @@ public final class AudioBridgeService extends Service {
             track.play();
 
             byte[] rxBuf = new byte[HEADER_BYTES + MAX_PAYLOAD];
+            byte[] pcmBuf = new byte[FRAME_PCM_BYTES * 2];
             DatagramPacket pkt = new DatagramPacket(rxBuf, rxBuf.length);
             MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
             TreeMap<Long, byte[]> jitter = new TreeMap<Long, byte[]>();
@@ -413,6 +497,8 @@ public final class AudioBridgeService extends Service {
                             if ((flags & FLAG_SILENCE_START) != 0) {
                                 idle = true;
                                 primed = false;
+                                sLevelL = 0f;
+                                sLevelR = 0f;
                                 jitter.clear();
                                 if (!paused) {
                                     track.pause();
@@ -423,7 +509,7 @@ public final class AudioBridgeService extends Service {
                                 /* Keepalive only; keep audio paused if idle. */
                             } else if ((flags & FLAG_OPUS) != 0 && payloadLen > 0) {
                                 idle = false;
-                                if (paused) {
+                                if (paused && !muted) {
                                     track.play();
                                     paused = false;
                                 }
@@ -468,6 +554,23 @@ public final class AudioBridgeService extends Service {
                     }
                 }
 
+                boolean wantMute = muted;
+                if (wantMute != localMuted) {
+                    localMuted = wantMute;
+                    if (localMuted) {
+                        sLevelL = 0f;
+                        sLevelR = 0f;
+                        if (!paused) {
+                            track.pause();
+                            track.flush();
+                            paused = true;
+                        }
+                    } else if (!idle && paused) {
+                        track.play();
+                        paused = false;
+                    }
+                }
+
                 for (;;) {
                     int outIdx = codec.dequeueOutputBuffer(info, 0);
                     if (outIdx < 0) {
@@ -475,16 +578,21 @@ public final class AudioBridgeService extends Service {
                     }
                     ByteBuffer outBuf = codec.getOutputBuffer(outIdx);
                     if (outBuf != null && info.size > 0 && !idle) {
-                        byte[] pcm = new byte[info.size];
+                        if (pcmBuf.length < info.size) {
+                            pcmBuf = new byte[info.size];
+                        }
                         outBuf.position(info.offset);
-                        outBuf.get(pcm, 0, info.size);
-                        int off = 0;
-                        while (off < pcm.length && running && !idle) {
-                            int w = track.write(pcm, off, pcm.length - off);
-                            if (w <= 0) {
-                                break;
+                        outBuf.get(pcmBuf, 0, info.size);
+                        updateMeters(pcmBuf, info.size, localMuted);
+                        if (!localMuted) {
+                            int off = 0;
+                            while (off < info.size && running && !idle && !muted) {
+                                int w = track.write(pcmBuf, off, info.size - off);
+                                if (w <= 0) {
+                                    break;
+                                }
+                                off += w;
                             }
-                            off += w;
                         }
                     }
                     codec.releaseOutputBuffer(outIdx, false);
@@ -493,6 +601,8 @@ public final class AudioBridgeService extends Service {
                 nowMs = SystemClock.elapsedRealtime();
                 if (connected && nowMs - lastRxMs > CONN_TIMEOUT_MS) {
                     connected = false;
+                    sLevelL = 0f;
+                    sLevelR = 0f;
                 }
 
                 if (nowMs - lastStatsMs >= 1000L) {
@@ -501,12 +611,13 @@ public final class AudioBridgeService extends Service {
                     bytesWindow = 0;
                     lastStatsMs = nowMs;
 
-                    sStatus = new Status(true, connected, idle, host, port, smooth,
+                    sStatus = new Status(true, connected, idle, localMuted, host, port, smooth,
                             rxFrames, lostFrames, droppedFrames, kbps, "");
 
                     String stateLabel = !connected ? ("Waiting for " + host)
-                            : idle ? "Idle (silence gating)"
-                            : String.format("Streaming %.0f kbps (%s)", kbps, smooth ? "Smooth" : "Low Latency");
+                            : localMuted ? ("Muted · " + host)
+                            : idle ? "Idle · silence"
+                            : ("Streaming · " + host + (smooth ? " (Smooth)" : " (Low latency)"));
                     updateNotification(stateLabel);
                 }
             }
@@ -538,8 +649,11 @@ public final class AudioBridgeService extends Service {
                 track.release();
             }
             running = false;
+            muted = false;
+            sLevelL = 0f;
+            sLevelR = 0f;
             releaseLocks();
-            sStatus = new Status(false, false, false, host, port, smooth,
+            sStatus = new Status(false, false, false, false, host, port, smooth,
                     rxFrames, lostFrames, droppedFrames, 0.0, error);
         }
     }

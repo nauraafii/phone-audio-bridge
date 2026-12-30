@@ -5,22 +5,31 @@ import android.app.Activity;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.content.res.ColorStateList;
+import android.content.res.Configuration;
 import android.graphics.Color;
+import android.graphics.Insets;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.InputType;
+import android.transition.AutoTransition;
+import android.transition.TransitionManager;
 import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.Window;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
+import android.view.animation.DecelerateInterpolator;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
-import android.widget.RadioButton;
-import android.widget.RadioGroup;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
@@ -40,29 +49,89 @@ public final class MainActivity extends Activity {
     private static final int DISCOVERY_PORT = 19851;
     private static final int REQ_NOTIF = 101;
 
-    private static final int BG_DARK = Color.parseColor("#0F172A");
-    private static final int BG_CARD = Color.parseColor("#1E293B");
-    private static final int ACCENT = Color.parseColor("#38BDF8");
-    private static final int DANGER = Color.parseColor("#EF4444");
-    private static final int OK_GREEN = Color.parseColor("#22C55E");
-    private static final int WARN_AMBER = Color.parseColor("#F59E0B");
-    private static final int TEXT_MAIN = Color.parseColor("#F8FAFC");
-    private static final int TEXT_MUTED = Color.parseColor("#94A3B8");
+    private static final class Palette {
+        final boolean dark;
+        final int bg;
+        final int surface;
+        final int elevated;
+        final int hairline;
+        final int textPrimary;
+        final int textSecondary;
+        final int textMuted;
+        final int primaryBg;
+        final int primaryText;
+        final int accent;
+        final int live;
+        final int danger;
+        final int ripple;
 
-    private SharedPreferences prefs;
-    private EditText hostInput;
-    private EditText portInput;
-    private RadioButton rbLow;
-    private RadioButton rbSmooth;
-    private Button actionBtn;
-    private TextView statusBadge;
-    private TextView statsText;
-    private LinearLayout discoveredBox;
+        Palette(boolean dark) {
+            this.dark = dark;
+            if (dark) {
+                /* Matte Graphite Studio */
+                bg = Color.parseColor("#111113");
+                surface = Color.parseColor("#18181B");
+                elevated = Color.parseColor("#27272A");
+                hairline = Color.parseColor("#2A2A2F");
+                textPrimary = Color.parseColor("#F4F4F5");
+                textSecondary = Color.parseColor("#A1A1AA");
+                textMuted = Color.parseColor("#71717A");
+                primaryBg = Color.parseColor("#F4F4F5");
+                primaryText = Color.parseColor("#111113");
+                accent = Color.parseColor("#E59500");
+                live = Color.parseColor("#34C759");
+                danger = Color.parseColor("#DC2626");
+                ripple = Color.parseColor("#33FFFFFF");
+            } else {
+                /* Warm Paper / Braun Hardware */
+                bg = Color.parseColor("#F5F4F0");
+                surface = Color.parseColor("#ECEAE3");
+                elevated = Color.parseColor("#FFFFFF");
+                hairline = Color.parseColor("#DDDAD0");
+                textPrimary = Color.parseColor("#18181B");
+                textSecondary = Color.parseColor("#52525B");
+                textMuted = Color.parseColor("#71717A");
+                primaryBg = Color.parseColor("#18181B");
+                primaryText = Color.parseColor("#F5F4F0");
+                accent = Color.parseColor("#D9480F");
+                live = Color.parseColor("#15803D");
+                danger = Color.parseColor("#B91C1C");
+                ripple = Color.parseColor("#1F000000");
+            }
+        }
+    }
 
-    private final Handler uiHandler = new Handler(Looper.getMainLooper());
-    private final Map<String, String> discovered = new LinkedHashMap<String, String>();
-    private volatile boolean discovering = false;
-    private Thread discoveryThread;
+    private static final class InsetsListener implements View.OnApplyWindowInsetsListener {
+        private final MainActivity activity;
+
+        InsetsListener(MainActivity activity) {
+            this.activity = activity;
+        }
+
+        @Override
+        @SuppressWarnings("deprecation")
+        public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
+            int top;
+            int bottom;
+            int left;
+            int right;
+            if (Build.VERSION.SDK_INT >= 30) {
+                Insets bars = insets.getInsets(WindowInsets.Type.systemBars());
+                top = bars.top;
+                bottom = bars.bottom;
+                left = bars.left;
+                right = bars.right;
+            } else {
+                top = insets.getSystemWindowInsetTop();
+                bottom = insets.getSystemWindowInsetBottom();
+                left = insets.getSystemWindowInsetLeft();
+                right = insets.getSystemWindowInsetRight();
+            }
+            int p = activity.dp(20);
+            activity.rootLayout.setPadding(p + left, p + top, p + right, p + bottom);
+            return insets;
+        }
+    }
 
     private static final class StatusPoller implements Runnable {
         private final MainActivity activity;
@@ -74,27 +143,83 @@ public final class MainActivity extends Activity {
         @Override
         public void run() {
             activity.renderStatus();
-            activity.uiHandler.postDelayed(this, 500L);
+            activity.uiHandler.postDelayed(this, 400L);
         }
     }
 
-    private static final class ConnectButtonListener implements View.OnClickListener {
+    private static final class ConnectClickListener implements View.OnClickListener {
         private final MainActivity activity;
 
-        ConnectButtonListener(MainActivity activity) {
+        ConnectClickListener(MainActivity activity) {
             this.activity = activity;
         }
 
         @Override
         public void onClick(View v) {
+            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
             AudioBridgeService.Status st = AudioBridgeService.getSnapshot();
             if (st.running) {
                 activity.sendStop();
             } else {
                 String host = activity.hostInput.getText().toString().trim();
                 int port = activity.parsePort(activity.portInput.getText().toString().trim());
-                boolean smooth = activity.rbSmooth.isChecked();
+                boolean smooth = activity.profileSwitch.getSelectedIndex() == 1;
                 activity.connectTo(host, port, smooth);
+            }
+        }
+    }
+
+    private static final class MuteClickListener implements View.OnClickListener {
+        private final MainActivity activity;
+
+        MuteClickListener(MainActivity activity) {
+            this.activity = activity;
+        }
+
+        @Override
+        public void onClick(View v) {
+            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+            Intent intent = new Intent(activity, AudioBridgeService.class);
+            intent.setAction(AudioBridgeService.ACTION_TOGGLE_MUTE);
+            activity.startService(intent);
+            activity.renderStatus();
+        }
+    }
+
+    private static final class ManualToggleListener implements View.OnClickListener {
+        private final MainActivity activity;
+
+        ManualToggleListener(MainActivity activity) {
+            this.activity = activity;
+        }
+
+        @Override
+        public void onClick(View v) {
+            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+            activity.beginTransition();
+            activity.manualExpanded = !activity.manualExpanded;
+            activity.manualPanel.setVisibility(activity.manualExpanded ? View.VISIBLE : View.GONE);
+            activity.manualHeader.setText(activity.manualExpanded
+                    ? "Manual connection  \u25BE" : "Manual connection  \u203A");
+        }
+    }
+
+    private static final class ProfileListener implements SegmentedSwitchView.OnSelectionChangedListener {
+        private final MainActivity activity;
+
+        ProfileListener(MainActivity activity) {
+            this.activity = activity;
+        }
+
+        @Override
+        public void onSelectionChanged(int index) {
+            boolean smooth = (index == 1);
+            activity.prefs.edit().putBoolean(KEY_SMOOTH, smooth).apply();
+            AudioBridgeService.Status st = AudioBridgeService.getSnapshot();
+            if (st.running && !st.host.isEmpty()) {
+                activity.connectTo(st.host, st.port, smooth);
+            } else {
+                activity.renderStatus();
             }
         }
     }
@@ -112,9 +237,10 @@ public final class MainActivity extends Activity {
 
         @Override
         public void onClick(View v) {
+            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
             activity.hostInput.setText(ip);
             activity.portInput.setText(String.valueOf(port));
-            activity.connectTo(ip, port, activity.rbSmooth.isChecked());
+            activity.connectTo(ip, port, activity.profileSwitch.getSelectedIndex() == 1);
         }
     }
 
@@ -182,12 +308,39 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private SharedPreferences prefs;
+    private Palette palette;
+    private LinearLayout rootLayout;
+    private View statusDot;
+    private TextView statusLabel;
+    private TextView hostSubtitle;
+    private StereoMeterView meterView;
+    private TextView valBitrate;
+    private TextView valLoss;
+    private TextView valBuffer;
+    private Button actionBtn;
+    private Button muteBtn;
+    private SegmentedSwitchView profileSwitch;
+    private LinearLayout discoveredBox;
+    private TextView manualHeader;
+    private LinearLayout manualPanel;
+    private EditText hostInput;
+    private EditText portInput;
+    private boolean manualExpanded = false;
+    private boolean lastRunningState = false;
+
+    private final Handler uiHandler = new Handler(Looper.getMainLooper());
+    private final Map<String, String> discovered = new LinkedHashMap<String, String>();
     private final Runnable statusPoller = new StatusPoller(this);
+    private volatile boolean discovering = false;
+    private Thread discoveryThread;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        int night = getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
+        palette = new Palette(night == Configuration.UI_MODE_NIGHT_YES);
 
         if (Build.VERSION.SDK_INT >= 33) {
             if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
@@ -196,7 +349,11 @@ public final class MainActivity extends Activity {
             }
         }
 
-        setContentView(buildUi());
+        String savedHost = prefs.getString(KEY_HOST, "");
+        manualExpanded = savedHost.isEmpty();
+
+        setContentView(buildUi(savedHost));
+        configureSystemBars();
         renderStatus();
     }
 
@@ -204,6 +361,7 @@ public final class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         startDiscovery();
+        meterView.wake();
         uiHandler.post(statusPoller);
     }
 
@@ -214,148 +372,287 @@ public final class MainActivity extends Activity {
         super.onPause();
     }
 
+    @SuppressWarnings("deprecation")
+    private void configureSystemBars() {
+        Window window = getWindow();
+        window.getDecorView();
+        window.setStatusBarColor(palette.bg);
+        window.setNavigationBarColor(palette.bg);
+        if (Build.VERSION.SDK_INT >= 30) {
+            window.setDecorFitsSystemWindows(false);
+            WindowInsetsController ctrl = window.getInsetsController();
+            if (ctrl != null) {
+                int mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                        | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                ctrl.setSystemBarsAppearance(palette.dark ? 0 : mask, mask);
+            }
+        } else if (!palette.dark) {
+            View decor = window.getDecorView();
+            decor.setSystemUiVisibility(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
+        }
+    }
+
     private int dp(int v) {
         return Math.round(v * getResources().getDisplayMetrics().density);
     }
 
-    private GradientDrawable rounded(int color, int radiusDp) {
+    private GradientDrawable boxDrawable(int fill, int stroke, int radiusDp) {
         GradientDrawable gd = new GradientDrawable();
-        gd.setColor(color);
+        gd.setColor(fill);
         gd.setCornerRadius(dp(radiusDp));
+        if (stroke != 0) {
+            gd.setStroke(Math.max(1, dp(1)), stroke);
+        }
         return gd;
     }
 
-    private LinearLayout card() {
-        LinearLayout ll = new LinearLayout(this);
-        ll.setOrientation(LinearLayout.VERTICAL);
-        ll.setBackground(rounded(BG_CARD, 14));
-        int p = dp(16);
-        ll.setPadding(p, p, p, p);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.bottomMargin = dp(14);
-        ll.setLayoutParams(lp);
-        return ll;
+    private RippleDrawable rippleBox(int fill, int stroke, int radiusDp) {
+        GradientDrawable content = boxDrawable(fill, stroke, radiusDp);
+        GradientDrawable mask = boxDrawable(Color.WHITE, 0, radiusDp);
+        return new RippleDrawable(ColorStateList.valueOf(palette.ripple), content, mask);
     }
 
-    private TextView label(String text, int sizeSp, int color, boolean bold) {
+    private TextView text(String s, int sizeSp, int color, boolean mono) {
         TextView tv = new TextView(this);
-        tv.setText(text);
+        tv.setText(s);
         tv.setTextSize(sizeSp);
         tv.setTextColor(color);
-        if (bold) {
-            tv.setTypeface(Typeface.DEFAULT_BOLD);
+        if (mono) {
+            tv.setTypeface(Typeface.MONOSPACE);
+            tv.setFontFeatureSettings("tnum");
         }
         return tv;
     }
 
-    private View buildUi() {
+    private LinearLayout metricCell(String title, TextView valueView) {
+        LinearLayout cell = new LinearLayout(this);
+        cell.setOrientation(LinearLayout.VERTICAL);
+        cell.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView lbl = text(title, 11, palette.textMuted, false);
+        lbl.setPadding(0, 0, 0, dp(2));
+        cell.addView(lbl);
+        cell.addView(valueView);
+        return cell;
+    }
+
+    private View hairline() {
+        View v = new View(this);
+        v.setBackgroundColor(palette.hairline);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(1)));
+        v.setLayoutParams(lp);
+        return v;
+    }
+
+    private void beginTransition() {
+        AutoTransition tr = new AutoTransition();
+        tr.setDuration(180L);
+        tr.setInterpolator(new DecelerateInterpolator());
+        TransitionManager.beginDelayedTransition(rootLayout, tr);
+    }
+
+    private View buildUi(String savedHost) {
         ScrollView scroll = new ScrollView(this);
-        scroll.setBackgroundColor(BG_DARK);
+        scroll.setBackgroundColor(palette.bg);
+        scroll.setFillViewport(true);
 
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        int pad = dp(18);
-        root.setPadding(pad, dp(28), pad, pad);
+        rootLayout = new LinearLayout(this);
+        rootLayout.setOrientation(LinearLayout.VERTICAL);
+        int p = dp(20);
+        rootLayout.setPadding(p, p, p, p);
+        scroll.setOnApplyWindowInsetsListener(new InsetsListener(this));
 
-        root.addView(label("Phone Audio Bridge", 24, TEXT_MAIN, true));
-        TextView sub = label("Wi-Fi Opus · Low-Latency Receiver", 13, TEXT_MUTED, false);
-        sub.setPadding(0, dp(2), 0, dp(18));
-        root.addView(sub);
+        /* 1. Header */
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams headerLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        headerLp.bottomMargin = dp(20);
+        header.setLayoutParams(headerLp);
 
-        /* Status Card */
-        LinearLayout statusCard = card();
-        statusBadge = label("DISCONNECTED", 13, TEXT_MUTED, true);
-        statusCard.addView(statusBadge);
-        statsText = label("Ready to connect", 13, TEXT_MAIN, false);
-        statsText.setPadding(0, dp(8), 0, 0);
-        statsText.setLineSpacing(dp(3), 1.0f);
-        statusCard.addView(statsText);
-        root.addView(statusCard);
+        LinearLayout titleCol = new LinearLayout(this);
+        titleCol.setOrientation(LinearLayout.VERTICAL);
+        titleCol.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView title = text("Phone Audio Bridge", 20, palette.textPrimary, false);
+        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        titleCol.addView(title);
+        hostSubtitle = text("48 kHz stereo · Opus", 12, palette.textMuted, true);
+        hostSubtitle.setPadding(0, dp(2), 0, 0);
+        titleCol.addView(hostSubtitle);
+        header.addView(titleCol);
 
-        /* Discovered Laptops Card */
-        LinearLayout discCard = card();
-        discCard.addView(label("Discovered Laptops (LAN)", 13, TEXT_MUTED, true));
+        LinearLayout pill = new LinearLayout(this);
+        pill.setOrientation(LinearLayout.HORIZONTAL);
+        pill.setGravity(Gravity.CENTER_VERTICAL);
+        pill.setBackground(boxDrawable(palette.surface, palette.hairline, 20));
+        pill.setPadding(dp(10), dp(6), dp(12), dp(6));
+
+        statusDot = new View(this);
+        LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dp(8), dp(8));
+        dotLp.rightMargin = dp(8);
+        statusDot.setLayoutParams(dotLp);
+        statusDot.setBackground(boxDrawable(palette.textMuted, 0, 4));
+        pill.addView(statusDot);
+
+        statusLabel = text("Disconnected", 12, palette.textSecondary, false);
+        pill.addView(statusLabel);
+        header.addView(pill);
+        rootLayout.addView(header);
+
+        /* 2. Hero Instrument (Stereo Meter + Tabular Telemetry) */
+        LinearLayout instrument = new LinearLayout(this);
+        instrument.setOrientation(LinearLayout.VERTICAL);
+        instrument.setBackground(boxDrawable(palette.surface, palette.hairline, 16));
+        instrument.setPadding(dp(16), dp(16), dp(16), dp(16));
+        LinearLayout.LayoutParams instLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        instLp.bottomMargin = dp(16);
+        instrument.setLayoutParams(instLp);
+
+        meterView = new StereoMeterView(this);
+        meterView.applyColors(
+                palette.bg,
+                palette.accent,
+                palette.danger,
+                palette.textPrimary,
+                palette.textMuted,
+                palette.hairline);
+        instrument.addView(meterView);
+
+        View div = hairline();
+        ((LinearLayout.LayoutParams) div.getLayoutParams()).topMargin = dp(12);
+        ((LinearLayout.LayoutParams) div.getLayoutParams()).bottomMargin = dp(12);
+        instrument.addView(div);
+
+        LinearLayout metricsRow = new LinearLayout(this);
+        metricsRow.setOrientation(LinearLayout.HORIZONTAL);
+        valBitrate = text("—", 15, palette.textPrimary, true);
+        valLoss = text("—", 15, palette.textPrimary, true);
+        valBuffer = text("40 ms", 15, palette.textPrimary, true);
+        metricsRow.addView(metricCell("Bitrate", valBitrate));
+        metricsRow.addView(metricCell("Loss", valLoss));
+        metricsRow.addView(metricCell("Buffer", valBuffer));
+        instrument.addView(metricsRow);
+        rootLayout.addView(instrument);
+
+        /* 3. Primary Action + Quick Mute */
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams actLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        actLp.bottomMargin = dp(16);
+        actions.setLayoutParams(actLp);
+
+        actionBtn = new Button(this);
+        actionBtn.setText("Connect");
+        actionBtn.setAllCaps(false);
+        actionBtn.setTextSize(15);
+        actionBtn.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        actionBtn.setTextColor(palette.primaryText);
+        actionBtn.setBackground(rippleBox(palette.primaryBg, 0, 12));
+        actionBtn.setStateListAnimator(null);
+        actionBtn.setLayoutParams(new LinearLayout.LayoutParams(0, dp(52), 1f));
+        actionBtn.setOnClickListener(new ConnectClickListener(this));
+        actions.addView(actionBtn);
+
+        muteBtn = new Button(this);
+        muteBtn.setText("Mute");
+        muteBtn.setAllCaps(false);
+        muteBtn.setTextSize(14);
+        muteBtn.setTextColor(palette.textPrimary);
+        muteBtn.setBackground(rippleBox(palette.surface, palette.hairline, 12));
+        muteBtn.setStateListAnimator(null);
+        LinearLayout.LayoutParams muteLp = new LinearLayout.LayoutParams(dp(96), dp(52));
+        muteLp.leftMargin = dp(8);
+        muteBtn.setLayoutParams(muteLp);
+        muteBtn.setVisibility(View.GONE);
+        muteBtn.setOnClickListener(new MuteClickListener(this));
+        actions.addView(muteBtn);
+        rootLayout.addView(actions);
+
+        /* 4. Buffer Profile Segmented Switch */
+        TextView profileTitle = text("Buffer profile", 12, palette.textMuted, false);
+        profileTitle.setPadding(dp(2), 0, 0, dp(8));
+        rootLayout.addView(profileTitle);
+
+        profileSwitch = new SegmentedSwitchView(this);
+        profileSwitch.setLabels("Low latency · 40 ms", "Smooth · 80 ms");
+        profileSwitch.applyColors(
+                palette.surface,
+                palette.hairline,
+                palette.elevated,
+                palette.textPrimary,
+                palette.textMuted);
+        profileSwitch.setSelectedIndex(prefs.getBoolean(KEY_SMOOTH, false) ? 1 : 0, false);
+        profileSwitch.setOnSelectionChangedListener(new ProfileListener(this));
+        LinearLayout.LayoutParams swLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(48));
+        swLp.bottomMargin = dp(24);
+        profileSwitch.setLayoutParams(swLp);
+        rootLayout.addView(profileSwitch);
+
+        /* 5. Discovered Laptops (LAN) */
+        TextView discTitle = text("On this network", 12, palette.textMuted, false);
+        discTitle.setPadding(dp(2), 0, 0, dp(8));
+        rootLayout.addView(discTitle);
+
         discoveredBox = new LinearLayout(this);
         discoveredBox.setOrientation(LinearLayout.VERTICAL);
-        discoveredBox.setPadding(0, dp(8), 0, 0);
-        discoveredBox.addView(label("Listening on UDP 19851…", 13, TEXT_MUTED, false));
-        discCard.addView(discoveredBox);
-        root.addView(discCard);
+        discoveredBox.setBackground(boxDrawable(palette.surface, palette.hairline, 14));
+        LinearLayout.LayoutParams dbLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        dbLp.bottomMargin = dp(16);
+        discoveredBox.setLayoutParams(dbLp);
+        rebuildDiscoveredUi();
+        rootLayout.addView(discoveredBox);
 
-        /* Connection Settings Card */
-        LinearLayout connCard = card();
-        connCard.addView(label("Manual Host IP", 13, TEXT_MUTED, true));
+        /* 6. Collapsible Manual Connection */
+        manualHeader = text(manualExpanded ? "Manual connection  \u25BE" : "Manual connection  \u203A",
+                13, palette.textSecondary, false);
+        manualHeader.setBackground(rippleBox(Color.TRANSPARENT, 0, 10));
+        manualHeader.setPadding(dp(4), dp(12), dp(4), dp(12));
+        manualHeader.setClickable(true);
+        manualHeader.setOnClickListener(new ManualToggleListener(this));
+        rootLayout.addView(manualHeader);
 
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setPadding(0, dp(8), 0, dp(12));
+        manualPanel = new LinearLayout(this);
+        manualPanel.setOrientation(LinearLayout.HORIZONTAL);
+        manualPanel.setPadding(0, dp(4), 0, dp(12));
+        manualPanel.setVisibility(manualExpanded ? View.VISIBLE : View.GONE);
 
         hostInput = new EditText(this);
         hostInput.setHint("192.168.1.10");
-        hostInput.setHintTextColor(TEXT_MUTED);
-        hostInput.setTextColor(TEXT_MAIN);
-        hostInput.setBackground(rounded(BG_DARK, 10));
-        hostInput.setPadding(dp(12), dp(10), dp(12), dp(10));
+        hostInput.setHintTextColor(palette.textMuted);
+        hostInput.setTextColor(palette.textPrimary);
+        hostInput.setTypeface(Typeface.MONOSPACE);
+        hostInput.setTextSize(14);
+        hostInput.setBackground(boxDrawable(palette.surface, palette.hairline, 12));
+        hostInput.setPadding(dp(12), dp(12), dp(12), dp(12));
         hostInput.setSingleLine(true);
-        hostInput.setText(prefs.getString(KEY_HOST, ""));
+        hostInput.setText(savedHost);
         LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 2.2f);
+                0, dp(48), 2.2f);
         hlp.rightMargin = dp(8);
         hostInput.setLayoutParams(hlp);
-        row.addView(hostInput);
+        manualPanel.addView(hostInput);
 
         portInput = new EditText(this);
         portInput.setHint("19850");
-        portInput.setHintTextColor(TEXT_MUTED);
-        portInput.setTextColor(TEXT_MAIN);
+        portInput.setHintTextColor(palette.textMuted);
+        portInput.setTextColor(palette.textPrimary);
+        portInput.setTypeface(Typeface.MONOSPACE);
+        portInput.setTextSize(14);
         portInput.setInputType(InputType.TYPE_CLASS_NUMBER);
-        portInput.setBackground(rounded(BG_DARK, 10));
-        portInput.setPadding(dp(12), dp(10), dp(12), dp(10));
+        portInput.setBackground(boxDrawable(palette.surface, palette.hairline, 12));
+        portInput.setPadding(dp(12), dp(12), dp(12), dp(12));
         portInput.setSingleLine(true);
         portInput.setText(String.valueOf(prefs.getInt(KEY_PORT, 19850)));
-        portInput.setLayoutParams(new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f));
-        row.addView(portInput);
-        connCard.addView(row);
+        portInput.setLayoutParams(new LinearLayout.LayoutParams(0, dp(48), 1f));
+        manualPanel.addView(portInput);
+        rootLayout.addView(manualPanel);
 
-        connCard.addView(label("Buffer Profile", 13, TEXT_MUTED, true));
-        RadioGroup rg = new RadioGroup(this);
-        rg.setOrientation(RadioGroup.VERTICAL);
-        rg.setPadding(0, dp(4), 0, dp(12));
-
-        rbLow = new RadioButton(this);
-        rbLow.setText("Low Latency (~40 ms — video & calls)");
-        rbLow.setTextColor(TEXT_MAIN);
-        rbLow.setId(View.generateViewId());
-
-        rbSmooth = new RadioButton(this);
-        rbSmooth.setText("Smooth (~80 ms — music & weak Wi-Fi)");
-        rbSmooth.setTextColor(TEXT_MAIN);
-        rbSmooth.setId(View.generateViewId());
-
-        rg.addView(rbLow);
-        rg.addView(rbSmooth);
-        if (prefs.getBoolean(KEY_SMOOTH, false)) {
-            rbSmooth.setChecked(true);
-        } else {
-            rbLow.setChecked(true);
-        }
-        connCard.addView(rg);
-
-        actionBtn = new Button(this);
-        actionBtn.setText("CONNECT");
-        actionBtn.setTextColor(Color.WHITE);
-        actionBtn.setTypeface(Typeface.DEFAULT_BOLD);
-        actionBtn.setBackground(rounded(ACCENT, 12));
-        actionBtn.setGravity(Gravity.CENTER);
-        actionBtn.setPadding(0, dp(14), 0, dp(14));
-        actionBtn.setOnClickListener(new ConnectButtonListener(this));
-        connCard.addView(actionBtn);
-        root.addView(connCard);
-
-        scroll.addView(root);
+        scroll.addView(rootLayout);
         return scroll;
     }
 
@@ -372,7 +669,11 @@ public final class MainActivity extends Activity {
 
     private void connectTo(String host, int port, boolean smooth) {
         if (host.isEmpty()) {
-            statsText.setText("Enter laptop IP or tap a discovered device.");
+            beginTransition();
+            manualExpanded = true;
+            manualPanel.setVisibility(View.VISIBLE);
+            manualHeader.setText("Manual connection  \u25BE");
+            hostInput.requestFocus();
             return;
         }
         prefs.edit()
@@ -387,6 +688,7 @@ public final class MainActivity extends Activity {
         intent.putExtra(AudioBridgeService.EXTRA_PORT, port);
         intent.putExtra(AudioBridgeService.EXTRA_SMOOTH, smooth);
         startForegroundService(intent);
+        meterView.wake();
         renderStatus();
     }
 
@@ -399,75 +701,120 @@ public final class MainActivity extends Activity {
 
     private void renderStatus() {
         AudioBridgeService.Status st = AudioBridgeService.getSnapshot();
+        boolean smoothSelected = st.running ? st.smooth : (profileSwitch.getSelectedIndex() == 1);
+        valBuffer.setText(smoothSelected ? "80 ms" : "40 ms");
+
+        if (st.running != lastRunningState) {
+            beginTransition();
+            lastRunningState = st.running;
+            muteBtn.setVisibility(st.running ? View.VISIBLE : View.GONE);
+        }
+
         if (!st.running) {
-            statusBadge.setText("DISCONNECTED");
-            statusBadge.setTextColor(TEXT_MUTED);
-            actionBtn.setText("CONNECT");
-            actionBtn.setBackground(rounded(ACCENT, 12));
-            if (st.error != null && !st.error.isEmpty()) {
-                statsText.setText("Error: " + st.error);
-            } else if (st.rxFrames > 0) {
-                statsText.setText(String.format(Locale.US,
-                        "Last session: %d frames · %d lost · %d dropped",
-                        st.rxFrames, st.lostFrames, st.droppedFrames));
-            } else {
-                statsText.setText("Ready to connect");
-            }
+            statusDot.setBackground(boxDrawable(palette.textMuted, 0, 4));
+            statusLabel.setText("Disconnected");
+            statusLabel.setTextColor(palette.textSecondary);
+            actionBtn.setText("Connect");
+            actionBtn.setTextColor(palette.primaryText);
+            actionBtn.setBackground(rippleBox(palette.primaryBg, 0, 12));
+            valBitrate.setText("—");
+            valLoss.setText("—");
+            hostSubtitle.setText(st.error != null && !st.error.isEmpty()
+                    ? ("Error · " + st.error) : "48 kHz stereo · Opus");
             return;
         }
 
-        actionBtn.setText("DISCONNECT");
-        actionBtn.setBackground(rounded(DANGER, 12));
+        actionBtn.setText("Disconnect");
+        actionBtn.setTextColor(Color.WHITE);
+        actionBtn.setBackground(rippleBox(palette.danger, 0, 12));
+        hostSubtitle.setText(st.host + ":" + st.port);
+
+        if (st.muted) {
+            muteBtn.setText("Unmute");
+            muteBtn.setTextColor(palette.accent);
+            muteBtn.setBackground(rippleBox(palette.surface, palette.accent, 12));
+        } else {
+            muteBtn.setText("Mute");
+            muteBtn.setTextColor(palette.textPrimary);
+            muteBtn.setBackground(rippleBox(palette.surface, palette.hairline, 12));
+        }
 
         if (!st.connected) {
-            statusBadge.setText("CONNECTING…");
-            statusBadge.setTextColor(WARN_AMBER);
-            statsText.setText("Waiting for " + st.host + ":" + st.port);
+            statusDot.setBackground(boxDrawable(palette.accent, 0, 4));
+            statusLabel.setText("Connecting");
+            statusLabel.setTextColor(palette.accent);
+            valBitrate.setText("—");
+            valLoss.setText("—");
             return;
         }
 
-        if (st.idle) {
-            statusBadge.setText("IDLE (SILENCE GATING)");
-            statusBadge.setTextColor(WARN_AMBER);
+        if (st.muted) {
+            statusDot.setBackground(boxDrawable(palette.accent, 0, 4));
+            statusLabel.setText("Muted");
+            statusLabel.setTextColor(palette.accent);
+        } else if (st.idle) {
+            statusDot.setBackground(boxDrawable(palette.accent, 0, 4));
+            statusLabel.setText("Idle · silence");
+            statusLabel.setTextColor(palette.textSecondary);
         } else {
-            statusBadge.setText("STREAMING");
-            statusBadge.setTextColor(OK_GREEN);
+            statusDot.setBackground(boxDrawable(palette.live, 0, 4));
+            statusLabel.setText("Streaming");
+            statusLabel.setTextColor(palette.textPrimary);
+            meterView.wake();
         }
 
         long total = st.rxFrames + st.lostFrames;
         double lossPct = total > 0 ? (100.0 * st.lostFrames / total) : 0.0;
-        statsText.setText(String.format(Locale.US,
-                "Host: %s:%d (%s)\nBitrate: %.1f kbps · Loss: %.2f%%\nFrames: %d · Dropped: %d",
-                st.host, st.port, st.smooth ? "Smooth" : "Low Latency",
-                st.kbps, lossPct, st.rxFrames, st.droppedFrames));
+        valBitrate.setText(String.format(Locale.US, "%.0f kbps", st.kbps));
+        valLoss.setText(String.format(Locale.US, "%.1f%%", lossPct));
     }
 
     private void rebuildDiscoveredUi() {
+        if (rootLayout != null) {
+            beginTransition();
+        }
         discoveredBox.removeAllViews();
         if (discovered.isEmpty()) {
-            discoveredBox.addView(label("Listening on UDP 19851…", 13, TEXT_MUTED, false));
+            TextView empty = text("Listening for laptops on UDP 19851", 13, palette.textMuted, false);
+            empty.setPadding(dp(16), dp(14), dp(16), dp(14));
+            discoveredBox.addView(empty);
             return;
         }
-        for (Map.Entry<String, String> e : discovered.entrySet()) {
-            final String key = e.getKey();
-            final String[] parts = key.split(":");
-            final String ip = parts[0];
-            final int port = parts.length > 1 ? parsePort(parts[1]) : 19850;
-            final String name = e.getValue();
 
-            Button b = new Button(this);
-            b.setText(name + "  (" + ip + ":" + port + ")");
-            b.setAllCaps(false);
-            b.setTextColor(TEXT_MAIN);
-            b.setBackground(rounded(BG_DARK, 10));
-            b.setPadding(dp(12), dp(10), dp(12), dp(10));
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT);
-            lp.bottomMargin = dp(8);
-            b.setLayoutParams(lp);
-            b.setOnClickListener(new DiscoveredClickListener(this, ip, port));
-            discoveredBox.addView(b);
+        int i = 0;
+        int count = discovered.size();
+        for (Map.Entry<String, String> e : discovered.entrySet()) {
+            String key = e.getKey();
+            String[] parts = key.split(":");
+            String ip = parts[0];
+            int port = parts.length > 1 ? parsePort(parts[1]) : 19850;
+            String name = e.getValue();
+
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setMinimumHeight(dp(56));
+            row.setPadding(dp(16), dp(12), dp(16), dp(12));
+            row.setBackground(rippleBox(Color.TRANSPARENT, 0, 12));
+            row.setClickable(true);
+            row.setOnClickListener(new DiscoveredClickListener(this, ip, port));
+
+            LinearLayout col = new LinearLayout(this);
+            col.setOrientation(LinearLayout.VERTICAL);
+            col.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            col.addView(text(name, 14, palette.textPrimary, false));
+            TextView meta = text(ip + ":" + port, 12, palette.textMuted, true);
+            meta.setPadding(0, dp(2), 0, 0);
+            col.addView(meta);
+            row.addView(col);
+
+            TextView action = text("Connect", 13, palette.accent, false);
+            row.addView(action);
+
+            discoveredBox.addView(row);
+            if (++i < count) {
+                discoveredBox.addView(hairline());
+            }
         }
     }
 
