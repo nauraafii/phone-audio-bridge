@@ -1,0 +1,15 @@
+# Build artifacts
+build/
+*.o
+*.class
+*.dex
+*.apk
+
+# Signing keys & local secrets
+*.keystore
+*.jks
+
+# Editor / OS / logs
+.DS_Store
+*.swp
+*.log

@@ -1,0 +1,165 @@
+package com.phoneaudio;
+
+import android.media.AudioAttributes;
+import android.media.AudioFormat;
+import android.media.AudioTrack;
+import android.net.LocalServerSocket;
+import android.net.LocalSocket;
+import android.os.Build;
+
+import java.io.IOException;
+import java.io.InputStream;
+
+public final class Receiver {
+    private static final String SOCKET_NAME = "phoneaudio";
+    private static final int MAGIC = 0x5041;
+    private static final int SAMPLE_RATE = 48000;
+    private static final int HEADER_BYTES = 12;
+    private static final int PCM_BYTES = 1920; /* 10 ms * 48 kHz * 2 ch * 2 B */
+    private static final int PACKET_BYTES = HEADER_BYTES + PCM_BYTES;
+    private static final int MAX_PAYLOAD = 4096;
+    private static final int DRIFT_LIMIT_BYTES = PACKET_BYTES * 4; /* ~40 ms */
+
+    private Receiver() {}
+
+    private static int readU16Le(byte[] b, int off) {
+        return (b[off] & 0xFF) | ((b[off + 1] & 0xFF) << 8);
+    }
+
+    private static long readU32Le(byte[] b, int off) {
+        return ((long) (b[off] & 0xFF))
+                | ((long) (b[off + 1] & 0xFF) << 8)
+                | ((long) (b[off + 2] & 0xFF) << 16)
+                | ((long) (b[off + 3] & 0xFF) << 24);
+    }
+
+    private static boolean readFully(InputStream in, byte[] buf, int len) throws IOException {
+        int off = 0;
+        while (off < len) {
+            int n = in.read(buf, off, len - off);
+            if (n < 0) {
+                return false;
+            }
+            off += n;
+        }
+        return true;
+    }
+
+    private static AudioTrack createAudioTrack() {
+        int minBuf = AudioTrack.getMinBufferSize(
+                SAMPLE_RATE,
+                AudioFormat.CHANNEL_OUT_STEREO,
+                AudioFormat.ENCODING_PCM_16BIT);
+        int bufSize = Math.max(minBuf, PCM_BYTES * 2);
+
+        AudioAttributes attrs = new AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                .build();
+
+        AudioFormat format = new AudioFormat.Builder()
+                .setSampleRate(SAMPLE_RATE)
+                .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .build();
+
+        AudioTrack.Builder builder = new AudioTrack.Builder()
+                .setAudioAttributes(attrs)
+                .setAudioFormat(format)
+                .setBufferSizeInBytes(bufSize)
+                .setTransferMode(AudioTrack.MODE_STREAM);
+
+        if (Build.VERSION.SDK_INT >= 26) {
+            builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY);
+        }
+        return builder.build();
+    }
+
+    public static void main(String[] args) {
+        LocalServerSocket server = null;
+        LocalSocket client = null;
+        AudioTrack track = null;
+
+        try {
+            server = new LocalServerSocket(SOCKET_NAME);
+            System.out.println("PHONE_AUDIO_READY");
+            System.out.flush();
+
+            client = server.accept();
+            InputStream in = client.getInputStream();
+
+            track = createAudioTrack();
+            track.play();
+
+            byte[] header = new byte[HEADER_BYTES];
+            byte[] payload = new byte[MAX_PAYLOAD];
+            long frames = 0;
+            long dropped = 0;
+            long expectedSeq = -1;
+            long gaps = 0;
+
+            while (readFully(in, header, HEADER_BYTES)) {
+                int magic = readU16Le(header, 0);
+                long seq = readU32Le(header, 2);
+                int payloadLen = readU16Le(header, 10);
+
+                if (magic != MAGIC || payloadLen <= 0 || payloadLen > MAX_PAYLOAD) {
+                    System.err.println("receiver: invalid header magic=0x"
+                            + Integer.toHexString(magic) + " len=" + payloadLen);
+                    break;
+                }
+
+                if (!readFully(in, payload, payloadLen)) {
+                    break;
+                }
+
+                if (expectedSeq >= 0 && seq != expectedSeq) {
+                    gaps++;
+                }
+                expectedSeq = (seq + 1L) & 0xFFFFFFFFL;
+
+                /* Drift guard: drop queued frames if socket backlog exceeds ~40 ms. */
+                if (in.available() > DRIFT_LIMIT_BYTES) {
+                    dropped++;
+                    continue;
+                }
+
+                int written = 0;
+                while (written < payloadLen) {
+                    int w = track.write(payload, written, payloadLen - written);
+                    if (w <= 0) {
+                        throw new IOException("AudioTrack.write returned " + w);
+                    }
+                    written += w;
+                }
+                frames++;
+            }
+
+            System.err.println("receiver: done frames=" + frames
+                    + " dropped=" + dropped + " gaps=" + gaps);
+        } catch (IOException e) {
+            System.err.println("receiver: I/O error: " + e.getMessage());
+            System.exit(1);
+        } finally {
+            if (track != null) {
+                try {
+                    track.stop();
+                } catch (RuntimeException ignored) {
+                }
+                track.release();
+            }
+            if (client != null) {
+                try {
+                    client.close();
+                } catch (IOException ignored) {
+                }
+            }
+            if (server != null) {
+                try {
+                    server.close();
+                } catch (IOException ignored) {
+                }
+            }
+        }
+    }
+}
