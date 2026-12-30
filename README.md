@@ -2,6 +2,25 @@
 
 Low-latency PipeWire-to-Android audio forwarder with **Wi-Fi (UDP + Opus + PIN auth)** and **USB ADB (Raw PCM)** modes.
 
+## Screenshots
+
+### Interactive CLI Toolbox
+![phone-audio CLI Toolbox](docs/screenshots/cli-toolbox.png)
+
+### Android App (Adaptive Dark / Light)
+<table>
+  <tr>
+    <td align="center">
+      <img src="docs/screenshots/android-dark.png" width="270" alt="Phone Audio Bridge Dark Mode (Matte Graphite)" />
+      <br /><sub><b>Dark</b> — Matte Graphite</sub>
+    </td>
+    <td align="center">
+      <img src="docs/screenshots/android-light.png" width="270" alt="Phone Audio Bridge Light Mode (Warm Paper)" />
+      <br /><sub><b>Light</b> — Warm Paper</sub>
+    </td>
+  </tr>
+</table>
+
 ## Features
 
 - **Interactive CLI Toolbox (`phone-audio`):** detached background streaming (`setsid`), live telemetry, live log viewer (`ctrl+c` returns to menu without dropping audio), safe `key=value` config (`~/.config/phone-audio-bridge/config`, `chmod 600`).
