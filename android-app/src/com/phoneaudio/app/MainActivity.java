@@ -2,6 +2,7 @@ package com.phoneaudio.app;
 
 import android.Manifest;
 import android.app.Activity;
+import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
@@ -12,10 +13,12 @@ import android.graphics.Insets;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
+import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.text.InputType;
 import android.transition.AutoTransition;
 import android.transition.TransitionManager;
@@ -27,6 +30,7 @@ import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.animation.DecelerateInterpolator;
+import android.view.inputmethod.EditorInfo;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
@@ -37,6 +41,7 @@ import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
@@ -45,8 +50,10 @@ public final class MainActivity extends Activity {
     private static final String PREFS = "phone_audio_prefs";
     private static final String KEY_HOST = "host";
     private static final String KEY_PORT = "port";
+    private static final String KEY_PIN = "pin";
     private static final String KEY_SMOOTH = "smooth";
     private static final int DISCOVERY_PORT = 19851;
+    private static final long DISCOVERY_TTL_MS = 8000L;
     private static final int REQ_NOTIF = 101;
 
     private static final class Palette {
@@ -101,6 +108,38 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private static final class ScrollToFocusRunnable implements Runnable {
+        private final ScrollView scroll;
+        private final View target;
+        private final int imeBottom;
+
+        ScrollToFocusRunnable(ScrollView scroll, View target, int imeBottom) {
+            this.scroll = scroll;
+            this.target = target;
+            this.imeBottom = imeBottom;
+        }
+
+        @Override
+        public void run() {
+            int visibleH = Math.max(1, scroll.getHeight() - imeBottom);
+            int pad = Math.round(24f * scroll.getResources().getDisplayMetrics().density);
+            if (target != null) {
+                int y = target.getBottom();
+                View p = (View) target.getParent();
+                while (p != null && p != scroll) {
+                    y += p.getTop();
+                    if (!(p.getParent() instanceof View)) {
+                        break;
+                    }
+                    p = (View) p.getParent();
+                }
+                scroll.smoothScrollTo(0, Math.max(0, y - visibleH + pad));
+            } else {
+                scroll.fullScroll(View.FOCUS_DOWN);
+            }
+        }
+    }
+
     private static final class InsetsListener implements View.OnApplyWindowInsetsListener {
         private final MainActivity activity;
 
@@ -115,10 +154,13 @@ public final class MainActivity extends Activity {
             int bottom;
             int left;
             int right;
+            int imeBottom = 0;
             if (Build.VERSION.SDK_INT >= 30) {
                 Insets bars = insets.getInsets(WindowInsets.Type.systemBars());
+                Insets ime = insets.getInsets(WindowInsets.Type.ime());
                 top = bars.top;
-                bottom = bars.bottom;
+                imeBottom = ime.bottom;
+                bottom = Math.max(bars.bottom, ime.bottom);
                 left = bars.left;
                 right = bars.right;
             } else {
@@ -129,6 +171,10 @@ public final class MainActivity extends Activity {
             }
             int p = activity.dp(20);
             activity.rootLayout.setPadding(p + left, p + top, p + right, p + bottom);
+            if (imeBottom > 0 && activity.scrollView != null) {
+                View focused = activity.getCurrentFocus();
+                activity.scrollView.post(new ScrollToFocusRunnable(activity.scrollView, focused, imeBottom));
+            }
             return insets;
         }
     }
@@ -258,6 +304,7 @@ public final class MainActivity extends Activity {
         @Override
         public void run() {
             String prev = activity.discovered.put(key, name);
+            activity.discoveredSeenMs.put(key, Long.valueOf(SystemClock.elapsedRealtime()));
             if (!name.equals(prev)) {
                 activity.rebuildDiscoveredUi();
             }
@@ -310,6 +357,7 @@ public final class MainActivity extends Activity {
 
     private SharedPreferences prefs;
     private Palette palette;
+    private ScrollView scrollView;
     private LinearLayout rootLayout;
     private View statusDot;
     private TextView statusLabel;
@@ -326,11 +374,18 @@ public final class MainActivity extends Activity {
     private LinearLayout manualPanel;
     private EditText hostInput;
     private EditText portInput;
+    private EditText pinInput;
     private boolean manualExpanded = false;
     private boolean lastRunningState = false;
+    private int lastActionVisual = -1; /* 0=connect, 1=disconnect */
+    private int lastMuteVisual = -1;   /* 0=normal, 1=muted */
+    private int lastDotColor = 0;
+    private String lastHandledError = "";
+    private WifiManager.MulticastLock multicastLock;
 
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private final Map<String, String> discovered = new LinkedHashMap<String, String>();
+    private final Map<String, Long> discoveredSeenMs = new LinkedHashMap<String, Long>();
     private final Runnable statusPoller = new StatusPoller(this);
     private volatile boolean discovering = false;
     private Thread discoveryThread;
@@ -350,9 +405,11 @@ public final class MainActivity extends Activity {
         }
 
         String savedHost = prefs.getString(KEY_HOST, "");
-        manualExpanded = savedHost.isEmpty();
+        String savedPin = prefs.getString(KEY_PIN, "");
+        lastRunningState = AudioBridgeService.getSnapshot().running;
+        manualExpanded = savedHost.isEmpty() || savedPin.isEmpty();
 
-        setContentView(buildUi(savedHost));
+        setContentView(buildUi(savedHost, savedPin));
         configureSystemBars();
         renderStatus();
     }
@@ -451,16 +508,16 @@ public final class MainActivity extends Activity {
         TransitionManager.beginDelayedTransition(rootLayout, tr);
     }
 
-    private View buildUi(String savedHost) {
-        ScrollView scroll = new ScrollView(this);
-        scroll.setBackgroundColor(palette.bg);
-        scroll.setFillViewport(true);
+    private View buildUi(String savedHost, String savedPin) {
+        scrollView = new ScrollView(this);
+        scrollView.setBackgroundColor(palette.bg);
+        scrollView.setFillViewport(true);
 
         rootLayout = new LinearLayout(this);
         rootLayout.setOrientation(LinearLayout.VERTICAL);
         int p = dp(20);
         rootLayout.setPadding(p, p, p, p);
-        scroll.setOnApplyWindowInsetsListener(new InsetsListener(this));
+        scrollView.setOnApplyWindowInsetsListener(new InsetsListener(this));
 
         /* 1. Header */
         LinearLayout header = new LinearLayout(this);
@@ -566,7 +623,7 @@ public final class MainActivity extends Activity {
         LinearLayout.LayoutParams muteLp = new LinearLayout.LayoutParams(dp(96), dp(52));
         muteLp.leftMargin = dp(8);
         muteBtn.setLayoutParams(muteLp);
-        muteBtn.setVisibility(View.GONE);
+        muteBtn.setVisibility(lastRunningState ? View.VISIBLE : View.GONE);
         muteBtn.setOnClickListener(new MuteClickListener(this));
         actions.addView(muteBtn);
         rootLayout.addView(actions);
@@ -617,9 +674,12 @@ public final class MainActivity extends Activity {
         rootLayout.addView(manualHeader);
 
         manualPanel = new LinearLayout(this);
-        manualPanel.setOrientation(LinearLayout.HORIZONTAL);
+        manualPanel.setOrientation(LinearLayout.VERTICAL);
         manualPanel.setPadding(0, dp(4), 0, dp(12));
         manualPanel.setVisibility(manualExpanded ? View.VISIBLE : View.GONE);
+
+        LinearLayout addrRow = new LinearLayout(this);
+        addrRow.setOrientation(LinearLayout.HORIZONTAL);
 
         hostInput = new EditText(this);
         hostInput.setHint("192.168.1.10");
@@ -630,12 +690,13 @@ public final class MainActivity extends Activity {
         hostInput.setBackground(boxDrawable(palette.surface, palette.hairline, 12));
         hostInput.setPadding(dp(12), dp(12), dp(12), dp(12));
         hostInput.setSingleLine(true);
+        hostInput.setImeOptions(EditorInfo.IME_ACTION_NEXT);
         hostInput.setText(savedHost);
         LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(
                 0, dp(48), 2.2f);
         hlp.rightMargin = dp(8);
         hostInput.setLayoutParams(hlp);
-        manualPanel.addView(hostInput);
+        addrRow.addView(hostInput);
 
         portInput = new EditText(this);
         portInput.setHint("19850");
@@ -647,13 +708,33 @@ public final class MainActivity extends Activity {
         portInput.setBackground(boxDrawable(palette.surface, palette.hairline, 12));
         portInput.setPadding(dp(12), dp(12), dp(12), dp(12));
         portInput.setSingleLine(true);
+        portInput.setImeOptions(EditorInfo.IME_ACTION_NEXT);
         portInput.setText(String.valueOf(prefs.getInt(KEY_PORT, 19850)));
         portInput.setLayoutParams(new LinearLayout.LayoutParams(0, dp(48), 1f));
-        manualPanel.addView(portInput);
+        addrRow.addView(portInput);
+        manualPanel.addView(addrRow);
+
+        pinInput = new EditText(this);
+        pinInput.setHint("PIN (6 digits from laptop)");
+        pinInput.setHintTextColor(palette.textMuted);
+        pinInput.setTextColor(palette.textPrimary);
+        pinInput.setTypeface(Typeface.MONOSPACE);
+        pinInput.setTextSize(14);
+        pinInput.setInputType(InputType.TYPE_CLASS_NUMBER);
+        pinInput.setBackground(boxDrawable(palette.surface, palette.hairline, 12));
+        pinInput.setPadding(dp(12), dp(12), dp(12), dp(12));
+        pinInput.setSingleLine(true);
+        pinInput.setImeOptions(EditorInfo.IME_ACTION_DONE);
+        pinInput.setText(savedPin);
+        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(48));
+        plp.topMargin = dp(8);
+        pinInput.setLayoutParams(plp);
+        manualPanel.addView(pinInput);
         rootLayout.addView(manualPanel);
 
-        scroll.addView(rootLayout);
-        return scroll;
+        scrollView.addView(rootLayout);
+        return scrollView;
     }
 
     private int parsePort(String s) {
@@ -668,6 +749,7 @@ public final class MainActivity extends Activity {
     }
 
     private void connectTo(String host, int port, boolean smooth) {
+        String pin = pinInput.getText().toString().trim();
         if (host.isEmpty()) {
             beginTransition();
             manualExpanded = true;
@@ -676,9 +758,20 @@ public final class MainActivity extends Activity {
             hostInput.requestFocus();
             return;
         }
+        if (pin.isEmpty()) {
+            beginTransition();
+            manualExpanded = true;
+            manualPanel.setVisibility(View.VISIBLE);
+            manualHeader.setText("Manual connection  \u25BE");
+            pinInput.requestFocus();
+            hostSubtitle.setText("Enter 6-digit PIN from laptop");
+            return;
+        }
+        lastHandledError = "";
         prefs.edit()
                 .putString(KEY_HOST, host)
                 .putInt(KEY_PORT, port)
+                .putString(KEY_PIN, pin)
                 .putBoolean(KEY_SMOOTH, smooth)
                 .apply();
 
@@ -686,6 +779,7 @@ public final class MainActivity extends Activity {
         intent.setAction(AudioBridgeService.ACTION_START);
         intent.putExtra(AudioBridgeService.EXTRA_HOST, host);
         intent.putExtra(AudioBridgeService.EXTRA_PORT, port);
+        intent.putExtra(AudioBridgeService.EXTRA_PIN, pin);
         intent.putExtra(AudioBridgeService.EXTRA_SMOOTH, smooth);
         startForegroundService(intent);
         meterView.wake();
@@ -699,7 +793,35 @@ public final class MainActivity extends Activity {
         renderStatus();
     }
 
+    private void setDotColor(int color) {
+        if (lastDotColor != color) {
+            lastDotColor = color;
+            statusDot.setBackground(boxDrawable(color, 0, 4));
+        }
+    }
+
+    private void pruneStaleDiscovered() {
+        if (discoveredSeenMs.isEmpty()) {
+            return;
+        }
+        long now = SystemClock.elapsedRealtime();
+        boolean removed = false;
+        Iterator<Map.Entry<String, Long>> it = discoveredSeenMs.entrySet().iterator();
+        while (it.hasNext()) {
+            Map.Entry<String, Long> entry = it.next();
+            if (now - entry.getValue().longValue() > DISCOVERY_TTL_MS) {
+                discovered.remove(entry.getKey());
+                it.remove();
+                removed = true;
+            }
+        }
+        if (removed) {
+            rebuildDiscoveredUi();
+        }
+    }
+
     private void renderStatus() {
+        pruneStaleDiscovered();
         AudioBridgeService.Status st = AudioBridgeService.getSnapshot();
         boolean smoothSelected = st.running ? st.smooth : (profileSwitch.getSelectedIndex() == 1);
         valBuffer.setText(smoothSelected ? "80 ms" : "40 ms");
@@ -711,36 +833,57 @@ public final class MainActivity extends Activity {
         }
 
         if (!st.running) {
-            statusDot.setBackground(boxDrawable(palette.textMuted, 0, 4));
+            setDotColor(palette.textMuted);
             statusLabel.setText("Disconnected");
             statusLabel.setTextColor(palette.textSecondary);
-            actionBtn.setText("Connect");
-            actionBtn.setTextColor(palette.primaryText);
-            actionBtn.setBackground(rippleBox(palette.primaryBg, 0, 12));
+            if (lastActionVisual != 0) {
+                lastActionVisual = 0;
+                actionBtn.setText("Connect");
+                actionBtn.setTextColor(palette.primaryText);
+                actionBtn.setBackground(rippleBox(palette.primaryBg, 0, 12));
+            }
             valBitrate.setText("—");
             valLoss.setText("—");
-            hostSubtitle.setText(st.error != null && !st.error.isEmpty()
-                    ? ("Error · " + st.error) : "48 kHz stereo · Opus");
+            if (st.error != null && !st.error.isEmpty()) {
+                hostSubtitle.setText("Error · " + st.error);
+                if (!st.error.equals(lastHandledError) && st.error.contains("PIN")) {
+                    lastHandledError = st.error;
+                    beginTransition();
+                    manualExpanded = true;
+                    manualPanel.setVisibility(View.VISIBLE);
+                    manualHeader.setText("Manual connection  \u25BE");
+                    pinInput.requestFocus();
+                }
+            } else {
+                hostSubtitle.setText("48 kHz stereo · Opus");
+            }
             return;
         }
 
-        actionBtn.setText("Disconnect");
-        actionBtn.setTextColor(Color.WHITE);
-        actionBtn.setBackground(rippleBox(palette.danger, 0, 12));
+        if (lastActionVisual != 1) {
+            lastActionVisual = 1;
+            actionBtn.setText("Disconnect");
+            actionBtn.setTextColor(Color.WHITE);
+            actionBtn.setBackground(rippleBox(palette.danger, 0, 12));
+        }
         hostSubtitle.setText(st.host + ":" + st.port);
 
-        if (st.muted) {
-            muteBtn.setText("Unmute");
-            muteBtn.setTextColor(palette.accent);
-            muteBtn.setBackground(rippleBox(palette.surface, palette.accent, 12));
-        } else {
-            muteBtn.setText("Mute");
-            muteBtn.setTextColor(palette.textPrimary);
-            muteBtn.setBackground(rippleBox(palette.surface, palette.hairline, 12));
+        int wantMuteVis = st.muted ? 1 : 0;
+        if (lastMuteVisual != wantMuteVis) {
+            lastMuteVisual = wantMuteVis;
+            if (st.muted) {
+                muteBtn.setText("Unmute");
+                muteBtn.setTextColor(palette.accent);
+                muteBtn.setBackground(rippleBox(palette.surface, palette.accent, 12));
+            } else {
+                muteBtn.setText("Mute");
+                muteBtn.setTextColor(palette.textPrimary);
+                muteBtn.setBackground(rippleBox(palette.surface, palette.hairline, 12));
+            }
         }
 
         if (!st.connected) {
-            statusDot.setBackground(boxDrawable(palette.accent, 0, 4));
+            setDotColor(palette.accent);
             statusLabel.setText("Connecting");
             statusLabel.setTextColor(palette.accent);
             valBitrate.setText("—");
@@ -749,15 +892,15 @@ public final class MainActivity extends Activity {
         }
 
         if (st.muted) {
-            statusDot.setBackground(boxDrawable(palette.accent, 0, 4));
+            setDotColor(palette.accent);
             statusLabel.setText("Muted");
             statusLabel.setTextColor(palette.accent);
         } else if (st.idle) {
-            statusDot.setBackground(boxDrawable(palette.accent, 0, 4));
+            setDotColor(palette.accent);
             statusLabel.setText("Idle · silence");
             statusLabel.setTextColor(palette.textSecondary);
         } else {
-            statusDot.setBackground(boxDrawable(palette.live, 0, 4));
+            setDotColor(palette.live);
             statusLabel.setText("Streaming");
             statusLabel.setTextColor(palette.textPrimary);
             meterView.wake();
@@ -822,6 +965,17 @@ public final class MainActivity extends Activity {
         if (discovering) {
             return;
         }
+        WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+        if (wm != null && multicastLock == null) {
+            multicastLock = wm.createMulticastLock("PhoneAudioBridge::Discovery");
+            multicastLock.setReferenceCounted(false);
+        }
+        if (multicastLock != null && !multicastLock.isHeld()) {
+            try {
+                multicastLock.acquire();
+            } catch (SecurityException ignored) {
+            }
+        }
         discovering = true;
         discoveryThread = new Thread(new BeaconListenerRunnable(this), "BeaconListener");
         discoveryThread.start();
@@ -833,6 +987,9 @@ public final class MainActivity extends Activity {
         discoveryThread = null;
         if (t != null) {
             t.interrupt();
+        }
+        if (multicastLock != null && multicastLock.isHeld()) {
+            multicastLock.release();
         }
     }
 }

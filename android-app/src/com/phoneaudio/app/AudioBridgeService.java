@@ -5,11 +5,14 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.ServiceInfo;
 import android.media.AudioAttributes;
 import android.media.AudioFormat;
+import android.media.AudioManager;
 import android.media.AudioTrack;
 import android.media.MediaCodec;
 import android.media.MediaFormat;
@@ -30,6 +33,7 @@ import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public final class AudioBridgeService extends Service {
     public static final String ACTION_START = "com.phoneaudio.app.START";
@@ -38,6 +42,7 @@ public final class AudioBridgeService extends Service {
     public static final String EXTRA_HOST = "host";
     public static final String EXTRA_PORT = "port";
     public static final String EXTRA_SMOOTH = "smooth";
+    public static final String EXTRA_PIN = "pin";
 
     private static final String TAG = "PhoneAudioBridge";
     private static final String CHANNEL_ID = "phone_audio_channel";
@@ -56,8 +61,10 @@ public final class AudioBridgeService extends Service {
     private static final int FRAME_PCM_BYTES = 3840; /* 20 ms * 48 kHz * 2 ch * 2 B */
     private static final long SUB_INTERVAL_MS = 2000L;
     private static final long CONN_TIMEOUT_MS = 6500L;
+    private static final long AUTO_IDLE_MS = 600L;
+    private static final long WIFI_LOCK_RELEASE_MS = 10000L;
+    private static final int MAX_BURST_DRAIN = 8;
 
-    private static final byte[] MSG_SUB = "PAB_SUB\n".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] MSG_BYE = "PAB_BYE\n".getBytes(StandardCharsets.US_ASCII);
 
     public static final class Status {
@@ -109,12 +116,40 @@ public final class AudioBridgeService extends Service {
         return sLevelR;
     }
 
+    private final AtomicInteger sessionGen = new AtomicInteger(0);
+    private volatile int activeGen = 0;
+    private volatile DatagramSocket activeSocket = null;
     private volatile boolean running = false;
     private volatile boolean muted = false;
     private volatile String lastNotifText = "";
     private Thread workerThread;
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
+    private NoisyReceiver noisyReceiver;
+
+    private static final class NoisyReceiver extends BroadcastReceiver {
+        private final AudioBridgeService service;
+
+        NoisyReceiver(AudioBridgeService service) {
+            this.service = service;
+        }
+
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (intent != null && AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(intent.getAction())) {
+                if (service.running && !service.muted) {
+                    service.muted = true;
+                    sLevelL = 0f;
+                    sLevelR = 0f;
+                    Status prev = sStatus;
+                    sStatus = new Status(prev.running, prev.connected, prev.idle, true,
+                            prev.host, prev.port, prev.smooth, prev.rxFrames, prev.lostFrames,
+                            prev.droppedFrames, prev.kbps, prev.error);
+                    service.updateNotification("Muted (headset unplugged)");
+                }
+            }
+        }
+    }
 
     @Override
     public IBinder onBind(Intent intent) {
@@ -160,6 +195,12 @@ public final class AudioBridgeService extends Service {
             String host = intent.getStringExtra(EXTRA_HOST);
             int port = intent.getIntExtra(EXTRA_PORT, 19850);
             boolean smooth = intent.getBooleanExtra(EXTRA_SMOOTH, false);
+            String pin = intent.getStringExtra(EXTRA_PIN);
+            if (pin == null) {
+                pin = "";
+            } else {
+                pin = pin.trim();
+            }
             if (host == null || host.trim().isEmpty()) {
                 sStatus = new Status(false, false, false, false, "", port, smooth, 0, 0, 0, 0.0, "Host IP empty");
                 stopSelf();
@@ -177,7 +218,7 @@ public final class AudioBridgeService extends Service {
             }
 
             stopBridge();
-            startBridge(host, port, smooth);
+            startBridge(host, port, smooth, pin);
         }
         return START_NOT_STICKY;
     }
@@ -231,6 +272,23 @@ public final class AudioBridgeService extends Service {
         }
     }
 
+    private void acquireWifiLock() {
+        WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+        if (wm != null && wifiLock == null) {
+            wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "PhoneAudioBridge::WifiLock");
+            wifiLock.setReferenceCounted(false);
+        }
+        if (wifiLock != null && !wifiLock.isHeld()) {
+            wifiLock.acquire();
+        }
+    }
+
+    private void releaseWifiLock() {
+        if (wifiLock != null && wifiLock.isHeld()) {
+            wifiLock.release();
+        }
+    }
+
     private void acquireLocks() {
         PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
         if (pm != null && wakeLock == null) {
@@ -238,18 +296,11 @@ public final class AudioBridgeService extends Service {
             wakeLock.setReferenceCounted(false);
             wakeLock.acquire();
         }
-        WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
-        if (wm != null && wifiLock == null) {
-            wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "PhoneAudioBridge::WifiLock");
-            wifiLock.setReferenceCounted(false);
-            wifiLock.acquire();
-        }
+        acquireWifiLock();
     }
 
     private void releaseLocks() {
-        if (wifiLock != null && wifiLock.isHeld()) {
-            wifiLock.release();
-        }
+        releaseWifiLock();
         wifiLock = null;
         if (wakeLock != null && wakeLock.isHeld()) {
             wakeLock.release();
@@ -257,42 +308,80 @@ public final class AudioBridgeService extends Service {
         wakeLock = null;
     }
 
+    private void registerNoisyReceiver() {
+        if (noisyReceiver != null) {
+            return;
+        }
+        noisyReceiver = new NoisyReceiver(this);
+        IntentFilter filter = new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY);
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(noisyReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            registerReceiver(noisyReceiver, filter);
+        }
+    }
+
+    private void unregisterNoisyReceiver() {
+        if (noisyReceiver != null) {
+            try {
+                unregisterReceiver(noisyReceiver);
+            } catch (IllegalArgumentException ignored) {
+            }
+            noisyReceiver = null;
+        }
+    }
+
     private static final class WorkerRunnable implements Runnable {
         private final AudioBridgeService service;
+        private final int gen;
         private final String host;
         private final int port;
         private final boolean smooth;
+        private final String pin;
 
-        WorkerRunnable(AudioBridgeService service, String host, int port, boolean smooth) {
+        WorkerRunnable(AudioBridgeService service, int gen, String host, int port,
+                       boolean smooth, String pin) {
             this.service = service;
+            this.gen = gen;
             this.host = host;
             this.port = port;
             this.smooth = smooth;
+            this.pin = pin;
         }
 
         @Override
         public void run() {
-            service.runLoop(host, port, smooth);
+            service.runLoop(gen, host, port, smooth, pin);
         }
     }
 
-    private void startBridge(String host, int port, boolean smooth) {
+    private void startBridge(String host, int port, boolean smooth, String pin) {
+        int gen = sessionGen.incrementAndGet();
+        activeGen = gen;
         running = true;
         muted = false;
         sLevelL = 0f;
         sLevelR = 0f;
         acquireLocks();
+        registerNoisyReceiver();
         sStatus = new Status(true, false, false, false, host, port, smooth, 0, 0, 0, 0.0, "");
-        workerThread = new Thread(new WorkerRunnable(this, host, port, smooth), "AudioBridgeWorker");
+        workerThread = new Thread(new WorkerRunnable(this, gen, host, port, smooth, pin), "AudioBridgeWorker");
         workerThread.start();
     }
 
     private void stopBridge() {
+        activeGen = sessionGen.incrementAndGet();
         running = false;
         muted = false;
         lastNotifText = "";
         sLevelL = 0f;
         sLevelR = 0f;
+        DatagramSocket sock = activeSocket;
+        activeSocket = null;
+        if (sock != null) {
+            sock.close();
+        }
+        unregisterNoisyReceiver();
         Thread t = workerThread;
         workerThread = null;
         if (t != null) {
@@ -411,9 +500,11 @@ public final class AudioBridgeService extends Service {
                 .build();
     }
 
-    private void runLoop(String host, int port, boolean smooth) {
+    private void runLoop(int gen, String host, int port, boolean smooth, String pin) {
         int targetFrames = smooth ? 4 : 2; /* ~80 ms vs ~40 ms */
         int maxFrames = targetFrames + 3;
+        byte[] subMsg = (pin != null && !pin.isEmpty()
+                ? ("PAB_SUB " + pin + "\n") : "PAB_SUB\n").getBytes(StandardCharsets.US_ASCII);
 
         DatagramSocket socket = null;
         MediaCodec codec = null;
@@ -427,12 +518,15 @@ public final class AudioBridgeService extends Service {
         long lastStatsMs = SystemClock.elapsedRealtime();
         long lastSubMs = 0;
         long lastRxMs = 0;
+        long lastAudioRxMs = 0;
+        long idleSinceMs = 0;
         long expectedSeq = -1;
         boolean connected = false;
         boolean idle = false;
         boolean paused = false;
         boolean localMuted = false;
         boolean primed = false;
+        boolean authDenied = false;
         double kbps = 0.0;
         String error = "";
 
@@ -441,6 +535,10 @@ public final class AudioBridgeService extends Service {
             socket = new DatagramSocket();
             socket.setSoTimeout(10);
             socket.setReceiveBufferSize(65536);
+            if (gen != activeGen) {
+                return;
+            }
+            activeSocket = socket;
 
             codec = createOpusDecoder();
             track = createAudioTrack(targetFrames);
@@ -453,82 +551,148 @@ public final class AudioBridgeService extends Service {
             TreeMap<Long, byte[]> jitter = new TreeMap<Long, byte[]>();
             long ptsUs = 0;
 
-            while (running) {
+            while (running && gen == activeGen) {
                 long nowMs = SystemClock.elapsedRealtime();
                 if (nowMs - lastSubMs >= SUB_INTERVAL_MS) {
-                    socket.send(new DatagramPacket(MSG_SUB, MSG_SUB.length, serverAddr, port));
+                    socket.send(new DatagramPacket(subMsg, subMsg.length, serverAddr, port));
                     lastSubMs = nowMs;
                 }
 
-                try {
-                    pkt.setLength(rxBuf.length);
-                    socket.receive(pkt);
+                /* Receive first packet (10 ms wait), then burst-drain up to MAX_BURST_DRAIN ready packets. */
+                for (int b = 0; b < MAX_BURST_DRAIN && running && gen == activeGen; b++) {
+                    try {
+                        socket.setSoTimeout(b == 0 ? 10 : 1);
+                        pkt.setLength(rxBuf.length);
+                        socket.receive(pkt);
+                    } catch (SocketTimeoutException ignored) {
+                        break;
+                    }
+
+                    /* Strictly validate sender IP and port to reject spoofed LAN datagrams. */
+                    if (!serverAddr.equals(pkt.getAddress()) || pkt.getPort() != port) {
+                        continue;
+                    }
+
                     int len = pkt.getLength();
+                    if (len >= 8 && rxBuf[0] == 'P' && rxBuf[1] == 'A' && rxBuf[2] == 'B'
+                            && rxBuf[3] == '_' && rxBuf[4] == 'D' && rxBuf[5] == 'E'
+                            && rxBuf[6] == 'N' && rxBuf[7] == 'Y') {
+                        error = "Invalid PIN";
+                        authDenied = true;
+                        running = false;
+                        break;
+                    }
                     if (len >= 7 && rxBuf[0] == 'P' && rxBuf[1] == 'A' && rxBuf[2] == 'B' && rxBuf[3] == '_') {
                         connected = true;
                         lastRxMs = SystemClock.elapsedRealtime();
-                    } else if (len >= HEADER_BYTES) {
-                        int magic = readU16Le(rxBuf, 0);
-                        int version = rxBuf[2] & 0xFF;
-                        int flags = rxBuf[3] & 0xFF;
-                        long seq = readU32Le(rxBuf, 4);
-                        int payloadLen = readU16Le(rxBuf, 12);
+                        continue;
+                    }
+                    if (len < HEADER_BYTES) {
+                        continue;
+                    }
 
-                        if (magic == MAGIC && version == VERSION && payloadLen <= MAX_PAYLOAD
-                                && HEADER_BYTES + payloadLen <= len) {
-                            connected = true;
-                            lastRxMs = SystemClock.elapsedRealtime();
-                            bytesWindow += len;
+                    int magic = readU16Le(rxBuf, 0);
+                    int version = rxBuf[2] & 0xFF;
+                    int flags = rxBuf[3] & 0xFF;
+                    long seq = readU32Le(rxBuf, 4);
+                    int payloadLen = readU16Le(rxBuf, 12);
 
-                            if (expectedSeq >= 0) {
-                                long diff = (seq - expectedSeq) & 0xFFFFFFFFL;
-                                if (diff > 0 && diff < 1000) {
-                                    lostFrames += diff;
-                                    expectedSeq = (seq + 1L) & 0xFFFFFFFFL;
-                                } else if (diff == 0) {
-                                    expectedSeq = (seq + 1L) & 0xFFFFFFFFL;
-                                } else if (diff >= 1000 && diff < 0x80000000L) {
-                                    expectedSeq = (seq + 1L) & 0xFFFFFFFFL;
-                                }
-                            } else {
+                    if (magic != MAGIC || version != VERSION || payloadLen > MAX_PAYLOAD
+                            || HEADER_BYTES + payloadLen > len) {
+                        continue;
+                    }
+
+                    connected = true;
+                    lastRxMs = SystemClock.elapsedRealtime();
+                    bytesWindow += len;
+
+                    if (expectedSeq >= 0) {
+                        long back = (expectedSeq - seq) & 0xFFFFFFFFL;
+                        if (seq == 0 || (back > 100L && back < 0x80000000L)) {
+                            /* Sender restarted; reset sequence tracking and decoder buffers. */
+                            expectedSeq = (seq + 1L) & 0xFFFFFFFFL;
+                            jitter.clear();
+                            codec.flush();
+                            primed = false;
+                        } else {
+                            long diff = (seq - expectedSeq) & 0xFFFFFFFFL;
+                            if (diff > 0 && diff < 1000L) {
+                                lostFrames += diff;
+                                expectedSeq = (seq + 1L) & 0xFFFFFFFFL;
+                            } else if (diff == 0) {
+                                expectedSeq = (seq + 1L) & 0xFFFFFFFFL;
+                            } else if (diff >= 1000L && diff < 0x80000000L) {
                                 expectedSeq = (seq + 1L) & 0xFFFFFFFFL;
                             }
+                        }
+                    } else {
+                        expectedSeq = (seq + 1L) & 0xFFFFFFFFL;
+                    }
 
-                            if ((flags & FLAG_SILENCE_START) != 0) {
-                                idle = true;
-                                primed = false;
-                                sLevelL = 0f;
-                                sLevelR = 0f;
-                                jitter.clear();
-                                if (!paused) {
-                                    track.pause();
-                                    track.flush();
-                                    paused = true;
-                                }
-                            } else if ((flags & FLAG_KEEPALIVE) != 0) {
-                                /* Keepalive only; keep audio paused if idle. */
-                            } else if ((flags & FLAG_OPUS) != 0 && payloadLen > 0) {
-                                idle = false;
-                                if (paused && !muted) {
-                                    track.play();
-                                    paused = false;
-                                }
-                                byte[] copy = new byte[payloadLen];
-                                System.arraycopy(rxBuf, HEADER_BYTES, copy, 0, payloadLen);
-                                jitter.put(seq, copy);
-                                rxFrames++;
+                    if ((flags & FLAG_SILENCE_START) != 0) {
+                        if (!idle) {
+                            idle = true;
+                            idleSinceMs = lastRxMs;
+                        }
+                        primed = false;
+                        sLevelL = 0f;
+                        sLevelR = 0f;
+                        jitter.clear();
+                        if (!paused) {
+                            track.pause();
+                            track.flush();
+                            paused = true;
+                        }
+                    } else if ((flags & FLAG_KEEPALIVE) != 0) {
+                        /* Keepalive only; preserve idle state. */
+                    } else if ((flags & FLAG_OPUS) != 0 && payloadLen > 0) {
+                        if (idle) {
+                            idle = false;
+                            idleSinceMs = 0;
+                            acquireWifiLock();
+                        }
+                        lastAudioRxMs = lastRxMs;
+                        if (paused && !muted) {
+                            track.play();
+                            paused = false;
+                        }
+                        byte[] copy = new byte[payloadLen];
+                        System.arraycopy(rxBuf, HEADER_BYTES, copy, 0, payloadLen);
+                        jitter.put(seq, copy);
+                        rxFrames++;
 
-                                while (jitter.size() > maxFrames) {
-                                    Map.Entry<Long, byte[]> oldest = jitter.pollFirstEntry();
-                                    if (oldest != null) {
-                                        droppedFrames++;
-                                    }
-                                }
+                        while (jitter.size() > maxFrames) {
+                            Map.Entry<Long, byte[]> oldest = jitter.pollFirstEntry();
+                            if (oldest != null) {
+                                droppedFrames++;
                             }
                         }
                     }
-                } catch (SocketTimeoutException ignored) {
-                    /* Normal polling timeout */
+                }
+
+                if (authDenied || !running) {
+                    break;
+                }
+
+                /* Auto-pause fallback if SILENCE_START UDP packet was lost. */
+                nowMs = SystemClock.elapsedRealtime();
+                if (connected && !idle && lastAudioRxMs > 0 && (nowMs - lastAudioRxMs) > AUTO_IDLE_MS) {
+                    idle = true;
+                    idleSinceMs = nowMs;
+                    primed = false;
+                    sLevelL = 0f;
+                    sLevelR = 0f;
+                    jitter.clear();
+                    if (!paused) {
+                        track.pause();
+                        track.flush();
+                        paused = true;
+                    }
+                }
+
+                /* Release low-latency WifiLock after prolonged silence to save phone battery. */
+                if (idle && idleSinceMs > 0 && (nowMs - idleSinceMs) >= WIFI_LOCK_RELEASE_MS) {
+                    releaseWifiLock();
                 }
 
                 if (!primed && jitter.size() >= targetFrames) {
@@ -622,10 +786,15 @@ public final class AudioBridgeService extends Service {
                 }
             }
         } catch (Exception e) {
-            error = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
-            Log.e(TAG, "Bridge error", e);
+            if (gen == activeGen && running) {
+                error = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+                Log.e(TAG, "Bridge error", e);
+            }
         } finally {
-            if (socket != null && serverAddr != null) {
+            if (activeSocket == socket) {
+                activeSocket = null;
+            }
+            if (socket != null && serverAddr != null && !authDenied && !socket.isClosed()) {
                 try {
                     socket.send(new DatagramPacket(MSG_BYE, MSG_BYE.length, serverAddr, port));
                 } catch (IOException ignored) {
@@ -648,13 +817,21 @@ public final class AudioBridgeService extends Service {
                 }
                 track.release();
             }
-            running = false;
-            muted = false;
-            sLevelL = 0f;
-            sLevelR = 0f;
-            releaseLocks();
-            sStatus = new Status(false, false, false, false, host, port, smooth,
-                    rxFrames, lostFrames, droppedFrames, 0.0, error);
+            if (gen == activeGen) {
+                running = false;
+                muted = false;
+                lastNotifText = "";
+                sLevelL = 0f;
+                sLevelR = 0f;
+                unregisterNoisyReceiver();
+                releaseLocks();
+                sStatus = new Status(false, false, false, false, host, port, smooth,
+                        rxFrames, lostFrames, droppedFrames, 0.0, error);
+                if (authDenied) {
+                    stopForeground(STOP_FOREGROUND_REMOVE);
+                    stopSelf();
+                }
+            }
         }
     }
 }

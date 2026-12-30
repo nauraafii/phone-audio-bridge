@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Loopback integration tests for build/sender in BOTH USB (TCP PCM) and Wi-Fi (UDP Opus + DTX) modes."""
+"""Loopback integration tests for build/sender: USB (TCP PCM) + Wi-Fi (UDP Opus, PIN auth, DTX)."""
 
 import math
 import os
@@ -22,6 +22,7 @@ HEADER_BYTES = 16
 HEADER_FMT = "<HBBIIHH"
 PCM_10MS = 1920
 PCM_20MS = 3840
+TEST_PIN = "654321"
 
 
 def recv_exact(conn: socket.socket, n: int) -> bytes:
@@ -104,31 +105,44 @@ def find_free_udp_port() -> int:
     return p
 
 
-def test_wifi_udp_opus_and_dtx() -> None:
+def test_wifi_udp_opus_pin_and_dtx() -> None:
     port = find_free_udp_port()
+    env = os.environ.copy()
+    env["PA_PIN"] = TEST_PIN
     proc = subprocess.Popen(
         [SENDER, "-m", "wifi", "-H", "127.0.0.1", "-p", str(port), "-d", "0", "-q"],
         stdin=subprocess.PIPE,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
+        env=env,
     )
 
     cli = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     cli.settimeout(0.5)
 
     try:
-        # Wait until sender binds UDP socket and acknowledges PAB_SUB.
-        acked = False
+        # 1. Missing PIN must be denied.
+        denied_missing = False
         for _ in range(30):
             cli.sendto(b"PAB_SUB\n", ("127.0.0.1", port))
             try:
                 data, _ = cli.recvfrom(128)
-                if data.startswith(b"PAB_ACK"):
-                    acked = True
+                if data.startswith(b"PAB_DENY"):
+                    denied_missing = True
                     break
             except socket.timeout:
                 time.sleep(0.05)
-        assert acked, "wifi sender did not reply with PAB_ACK"
+        assert denied_missing, "missing PIN was not rejected with PAB_DENY"
+
+        # 2. Wrong PIN must be denied.
+        cli.sendto(b"PAB_SUB 000000\n", ("127.0.0.1", port))
+        data, _ = cli.recvfrom(128)
+        assert data.startswith(b"PAB_DENY"), f"wrong PIN expected PAB_DENY, got {data!r}"
+
+        # 3. Correct PIN must be accepted with PAB_ACK.
+        cli.sendto(f"PAB_SUB {TEST_PIN}\n".encode("ascii"), ("127.0.0.1", port))
+        data, _ = cli.recvfrom(128)
+        assert data.startswith(b"PAB_ACK"), f"valid PIN expected PAB_ACK, got {data!r}"
 
         opus_count = 0
         silence_start_count = 0
@@ -170,7 +184,6 @@ def test_wifi_udp_opus_and_dtx() -> None:
         rx_thread = threading.Thread(target=receiver, daemon=True)
         rx_thread.start()
 
-        # Generate 1 x 20ms 440Hz stereo sine frame.
         sr = 48000
         sine_frame = bytearray(PCM_20MS)
         for i in range(960):
@@ -179,13 +192,11 @@ def test_wifi_udp_opus_and_dtx() -> None:
         silence_frame = bytes(PCM_20MS)
 
         assert proc.stdin is not None
-        # 25 frames (0.5 s) of sine audio
         for _ in range(25):
             proc.stdin.write(sine_frame)
             proc.stdin.flush()
             time.sleep(0.01)
 
-        # 140 frames (~2.8 s worth of silence paced over ~2.8 s so keepalive fires cleanly)
         for _ in range(140):
             proc.stdin.write(silence_frame)
             proc.stdin.flush()
@@ -207,7 +218,7 @@ def test_wifi_udp_opus_and_dtx() -> None:
 
         print(
             f"test_loopback[wifi]: PASS "
-            f"(opus={opus_count}, silence_start={silence_start_count}, keepalive={keepalive_count})"
+            f"(pin_auth=ok, opus={opus_count}, silence_start={silence_start_count}, keepalive={keepalive_count})"
         )
     finally:
         cli.close()
@@ -221,7 +232,7 @@ def main() -> int:
         print(f"error: missing {SENDER}; run ./scripts/build.sh first", file=sys.stderr)
         return 1
     test_usb_tcp()
-    test_wifi_udp_opus_and_dtx()
+    test_wifi_udp_opus_pin_and_dtx()
     return 0
 
 

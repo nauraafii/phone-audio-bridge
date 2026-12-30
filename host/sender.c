@@ -165,6 +165,9 @@ static int bind_udp_socket(const char *host, uint16_t port) {
     if (flags >= 0) {
         fcntl(fd, F_SETFL, flags | O_NONBLOCK);
     }
+    /* DSCP EF (0xB8) marks UDP audio packets for WMM Voice/Video priority on Wi-Fi routers. */
+    int tos = 0xB8;
+    (void)setsockopt(fd, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
     return fd;
 }
 
@@ -198,15 +201,30 @@ static void send_beacon(int beacon_fd, uint16_t discovery_port, uint16_t audio_p
     (void)sendto(beacon_fd, msg, (size_t)n, 0, (struct sockaddr *)&baddr, sizeof(baddr));
 }
 
+static int ct_equal(const char *a, size_t alen, const char *b, size_t blen) {
+    size_t max_len = (alen > blen) ? alen : blen;
+    unsigned char diff = (unsigned char)(alen != blen);
+    for (size_t i = 0; i < max_len; ++i) {
+        unsigned char ca = (i < alen) ? (unsigned char)a[i] : 0;
+        unsigned char cb = (i < blen) ? (unsigned char)b[i] : 0;
+        diff |= (unsigned char)(ca ^ cb);
+    }
+    return diff == 0;
+}
+
 typedef struct {
     int                has_client;
     struct sockaddr_in client_addr;
     uint64_t           last_sub_us;
+    uint64_t           last_deny_log_us;
     char               client_ip[INET_ADDRSTRLEN];
 } wifi_client_t;
 
-static void drain_control(int udp_fd, wifi_client_t *cl, int quiet) {
+static void drain_control(int udp_fd, wifi_client_t *cl, const char *pin,
+                          int is_idle, uint32_t *seq, uint64_t start_us, int quiet) {
     char buf[128];
+    size_t pin_len = (pin && pin[0] != '\0') ? strlen(pin) : 0;
+
     for (;;) {
         struct sockaddr_in src;
         socklen_t slen = sizeof(src);
@@ -215,7 +233,31 @@ static void drain_control(int udp_fd, wifi_client_t *cl, int quiet) {
             break;
         }
         buf[n] = '\0';
-        if (strncmp(buf, "PAB_SUB", 7) == 0) {
+        size_t len = (size_t)n;
+        while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r' || buf[len - 1] == ' ')) {
+            buf[--len] = '\0';
+        }
+
+        if (strncmp(buf, "PAB_SUB", 7) == 0 && (len == 7 || buf[7] == ' ')) {
+            if (pin_len > 0) {
+                int ok = (len > 8 && buf[7] == ' ' && ct_equal(buf + 8, len - 8, pin, pin_len));
+                if (!ok) {
+                    const char deny[] = "PAB_DENY\n";
+                    (void)sendto(udp_fd, deny, sizeof(deny) - 1, 0, (struct sockaddr *)&src, slen);
+                    uint64_t now_us = monotonic_us();
+                    if (!quiet && (cl->last_deny_log_us == 0 ||
+                                   (now_us >= cl->last_deny_log_us &&
+                                    (now_us - cl->last_deny_log_us) >= STATS_INTERVAL_US))) {
+                        char bad_ip[INET_ADDRSTRLEN];
+                        inet_ntop(AF_INET, &src.sin_addr, bad_ip, sizeof(bad_ip));
+                        fprintf(stderr, "sender[wifi]: rejected unauthorized subscribe from %s:%u\n",
+                                bad_ip, (unsigned)ntohs(src.sin_port));
+                        cl->last_deny_log_us = now_us;
+                    }
+                    continue;
+                }
+            }
+
             int is_new = !cl->has_client ||
                          cl->client_addr.sin_addr.s_addr != src.sin_addr.s_addr ||
                          cl->client_addr.sin_port != src.sin_port;
@@ -226,15 +268,30 @@ static void drain_control(int udp_fd, wifi_client_t *cl, int quiet) {
             const char ack[] = "PAB_ACK\n";
             (void)sendto(udp_fd, ack, sizeof(ack) - 1, 0, (struct sockaddr *)&src, slen);
             if (!quiet && is_new) {
-                fprintf(stderr, "sender: wifi client connected %s:%u\n",
+                fprintf(stderr, "sender[wifi]: client connected %s:%u\n",
                         cl->client_ip, (unsigned)ntohs(src.sin_port));
             }
-        } else if (strncmp(buf, "PAB_BYE", 7) == 0) {
+            if (is_new && is_idle) {
+                uint8_t idle_pkt[PA_HEADER_BYTES];
+                uint64_t now_us = monotonic_us();
+                pa_header_t hdr = {
+                    .magic = PA_MAGIC,
+                    .version = PA_VERSION,
+                    .flags = PA_FLAG_SILENCE_START,
+                    .seq = (*seq)++,
+                    .timestamp_us = (uint32_t)(now_us - start_us),
+                    .payload_len = 0,
+                    .sample_frames = 0,
+                };
+                pa_pack_header(idle_pkt, &hdr);
+                (void)sendto(udp_fd, idle_pkt, PA_HEADER_BYTES, 0, (struct sockaddr *)&src, slen);
+            }
+        } else if (strcmp(buf, "PAB_BYE") == 0) {
             if (cl->has_client &&
                 cl->client_addr.sin_addr.s_addr == src.sin_addr.s_addr &&
                 cl->client_addr.sin_port == src.sin_port) {
                 if (!quiet) {
-                    fprintf(stderr, "sender: wifi client disconnected %s:%u\n",
+                    fprintf(stderr, "sender[wifi]: client disconnected %s:%u\n",
                             cl->client_ip, (unsigned)ntohs(src.sin_port));
                 }
                 cl->has_client = 0;
@@ -276,6 +333,7 @@ static int run_usb_mode(const char *host, const char *port, int quiet) {
     uint64_t total_frames = 0;
     unsigned silent_ms = 0;
     int is_idle = 0;
+    int logged_idle = 0;
     int exit_code = 0;
 
     while (!g_stop) {
@@ -295,9 +353,12 @@ static int run_usb_mode(const char *host, const char *port, int quiet) {
         pa_header_t hdr;
         size_t send_len = 0;
         if (peak < SILENCE_PEAK_THRESH) {
-            silent_ms += PA_USB_FRAME_MS;
+            if (silent_ms < SILENCE_TIMEOUT_MS) {
+                silent_ms += PA_USB_FRAME_MS;
+            }
             if (!is_idle && silent_ms >= SILENCE_TIMEOUT_MS) {
                 is_idle = 1;
+                logged_idle = 0;
                 last_keepalive_us = now_us;
                 hdr.magic = PA_MAGIC;
                 hdr.version = PA_VERSION;
@@ -332,6 +393,7 @@ static int run_usb_mode(const char *host, const char *port, int quiet) {
         } else {
             silent_ms = 0;
             is_idle = 0;
+            logged_idle = 0;
             hdr.magic = PA_MAGIC;
             hdr.version = PA_VERSION;
             hdr.flags = 0;
@@ -356,9 +418,9 @@ static int run_usb_mode(const char *host, const char *port, int quiet) {
             total_frames++;
         }
 
-        if (!quiet && (now_us - last_stats_us) >= STATS_INTERVAL_US) {
+        if (!quiet && ((is_idle && !logged_idle) || (!is_idle && (now_us - last_stats_us) >= STATS_INTERVAL_US))) {
             double elapsed_s = (double)(now_us - last_stats_us) / 1000000.0;
-            double kbps = ((double)bytes_window * 8.0 / 1000.0) / elapsed_s;
+            double kbps = (elapsed_s > 0.001) ? (((double)bytes_window * 8.0 / 1000.0) / elapsed_s) : 0.0;
             fprintf(stderr, "sender[usb]: frames=%llu (+%llu), rate=%.1f kbps, state=%s\n",
                     (unsigned long long)total_frames,
                     (unsigned long long)frames_window,
@@ -367,6 +429,9 @@ static int run_usb_mode(const char *host, const char *port, int quiet) {
             last_stats_us = now_us;
             frames_window = 0;
             bytes_window = 0;
+            if (is_idle) {
+                logged_idle = 1;
+            }
         }
     }
 
@@ -377,7 +442,8 @@ static int run_usb_mode(const char *host, const char *port, int quiet) {
     return exit_code;
 }
 
-static int run_wifi_mode(const char *bind_host, uint16_t port, uint16_t discovery_port, int bitrate, int quiet) {
+static int run_wifi_mode(const char *bind_host, uint16_t port, uint16_t discovery_port,
+                         int bitrate, const char *pin, int quiet) {
     int udp_fd = bind_udp_socket(bind_host, port);
     if (udp_fd < 0) {
         return 1;
@@ -401,13 +467,14 @@ static int run_wifi_mode(const char *bind_host, uint16_t port, uint16_t discover
     }
     opus_encoder_ctl(enc, OPUS_SET_BITRATE(bitrate));
     opus_encoder_ctl(enc, OPUS_SET_SIGNAL(OPUS_SIGNAL_MUSIC));
-    opus_encoder_ctl(enc, OPUS_SET_INBAND_FEC(1));
-    opus_encoder_ctl(enc, OPUS_SET_PACKET_LOSS_PERC(5));
+    /* Android MediaCodec does not consume in-band FEC; dedicate full bitrate to audio quality. */
+    opus_encoder_ctl(enc, OPUS_SET_INBAND_FEC(0));
     opus_encoder_ctl(enc, OPUS_SET_COMPLEXITY(5)); /* low CPU on dual-core */
 
     if (!quiet) {
-        fprintf(stderr, "sender[wifi]: listening UDP %s:%u (Opus %d bps, %u ms, discovery=%u)\n",
-                bind_host, (unsigned)port, bitrate, PA_WIFI_FRAME_MS, (unsigned)discovery_port);
+        fprintf(stderr, "sender[wifi]: listening UDP %s:%u (Opus %d bps, %u ms, discovery=%u, auth=%s)\n",
+                bind_host, (unsigned)port, bitrate, PA_WIFI_FRAME_MS, (unsigned)discovery_port,
+                (pin && pin[0] != '\0') ? "pin" : "none");
     }
 
     wifi_client_t client;
@@ -428,6 +495,7 @@ static int run_wifi_mode(const char *bind_host, uint16_t port, uint16_t discover
     uint64_t total_frames = 0;
     unsigned silent_ms = 0;
     int is_idle = 0;
+    int logged_idle = 0;
     int exit_code = 0;
 
     send_beacon(beacon_fd, discovery_port, port, hostname);
@@ -452,7 +520,7 @@ static int run_wifi_mode(const char *bind_host, uint16_t port, uint16_t discover
 
         uint64_t now_us = monotonic_us();
         if (pfds[1].revents & POLLIN) {
-            drain_control(udp_fd, &client, quiet);
+            drain_control(udp_fd, &client, pin, is_idle, &seq, start_us, quiet);
             now_us = monotonic_us();
         }
 
@@ -495,9 +563,12 @@ static int run_wifi_mode(const char *bind_host, uint16_t port, uint16_t discover
             size_t send_len = 0;
 
             if (peak < SILENCE_PEAK_THRESH) {
-                silent_ms += PA_WIFI_FRAME_MS;
+                if (silent_ms < SILENCE_TIMEOUT_MS) {
+                    silent_ms += PA_WIFI_FRAME_MS;
+                }
                 if (!is_idle && silent_ms >= SILENCE_TIMEOUT_MS) {
                     is_idle = 1;
+                    logged_idle = 0;
                     last_keepalive_us = now_us;
                     if (client.has_client) {
                         hdr.magic = PA_MAGIC;
@@ -542,8 +613,13 @@ static int run_wifi_mode(const char *bind_host, uint16_t port, uint16_t discover
                     }
                 }
             } else {
+                if (is_idle) {
+                    /* Reset encoder state after prolonged silence to avoid stale predictor pop. */
+                    opus_encoder_ctl(enc, OPUS_RESET_STATE);
+                }
                 silent_ms = 0;
                 is_idle = 0;
+                logged_idle = 0;
                 if (client.has_client) {
                     for (size_t i = 0; i < PA_WIFI_SAMPLE_FRAMES * PA_CHANNELS; ++i) {
                         pcm_samples[i] = read_i16le(pcm_buf + i * 2);
@@ -577,9 +653,9 @@ static int run_wifi_mode(const char *bind_host, uint16_t port, uint16_t discover
             }
         }
 
-        if (!quiet && (now_us - last_stats_us) >= STATS_INTERVAL_US) {
+        if (!quiet && ((is_idle && !logged_idle) || (!is_idle && (now_us - last_stats_us) >= STATS_INTERVAL_US))) {
             double elapsed_s = (double)(now_us - last_stats_us) / 1000000.0;
-            double kbps = ((double)bytes_window * 8.0 / 1000.0) / elapsed_s;
+            double kbps = (elapsed_s > 0.001) ? (((double)bytes_window * 8.0 / 1000.0) / elapsed_s) : 0.0;
             fprintf(stderr, "sender[wifi]: frames=%llu (+%llu), rate=%.1f kbps, state=%s, client=%s\n",
                     (unsigned long long)total_frames,
                     (unsigned long long)frames_window,
@@ -589,6 +665,9 @@ static int run_wifi_mode(const char *bind_host, uint16_t port, uint16_t discover
             last_stats_us = now_us;
             frames_window = 0;
             bytes_window = 0;
+            if (is_idle) {
+                logged_idle = 1;
+            }
         }
     }
 
@@ -603,7 +682,7 @@ static int run_wifi_mode(const char *bind_host, uint16_t port, uint16_t discover
 
 static void print_usage(const char *prog) {
     fprintf(stderr,
-            "Usage: %s [-m usb|wifi] [-H host] [-p port] [-b bitrate] [-d discovery_port] [-q]\n",
+            "Usage: %s [-m usb|wifi] [-H host] [-p port] [-b bitrate] [-d discovery_port] [-k pin] [-q]\n",
             prog);
 }
 
@@ -612,21 +691,35 @@ int main(int argc, char **argv) {
     const char *host = NULL;
     const char *port_str = "19850";
     const char *disc_str = "19851";
+    const char *pin = "";
     int bitrate = PA_DEFAULT_BITRATE;
     int quiet = 0;
 
     int opt;
-    while ((opt = getopt(argc, argv, "m:H:p:b:d:qh")) != -1) {
+    while ((opt = getopt(argc, argv, "m:H:p:b:d:k:qh")) != -1) {
         switch (opt) {
             case 'm': mode = optarg; break;
             case 'H': host = optarg; break;
             case 'p': port_str = optarg; break;
             case 'b': bitrate = atoi(optarg); break;
             case 'd': disc_str = optarg; break;
+            case 'k': pin = optarg; break;
             case 'q': quiet = 1; break;
             case 'h': print_usage(argv[0]); return 0;
             default:  print_usage(argv[0]); return 2;
         }
+    }
+
+    if (pin[0] == '\0') {
+        const char *env_pin = getenv("PA_PIN");
+        if (env_pin && env_pin[0] != '\0') {
+            pin = env_pin;
+        }
+    }
+
+    if (strlen(pin) > 32) {
+        fprintf(stderr, "sender: pin must be at most 32 characters\n");
+        return 2;
     }
 
     char *end = NULL;
@@ -660,7 +753,7 @@ int main(int argc, char **argv) {
     }
     if (strcmp(mode, "wifi") == 0) {
         return run_wifi_mode(host ? host : "0.0.0.0", (uint16_t)port_val,
-                             (uint16_t)disc_val, bitrate, quiet);
+                             (uint16_t)disc_val, bitrate, pin, quiet);
     }
 
     fprintf(stderr, "sender: unknown mode '%s' (expected usb or wifi)\n", mode);

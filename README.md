@@ -1,13 +1,14 @@
 # phone-audio-bridge
 
-Low-latency PipeWire-to-Android audio forwarder with **Wi-Fi (UDP + Opus)** and **USB ADB (Raw PCM)** modes.
+Low-latency PipeWire-to-Android audio forwarder with **Wi-Fi (UDP + Opus + PIN auth)** and **USB ADB (Raw PCM)** modes.
 
 ## Features
 
-- **Interactive CLI Toolbox (`phone-audio`):** detached background streaming (`setsid`), live telemetry, optional live log viewer (`ctrl+c` returns to menu without dropping audio), persistent config (`~/.config/phone-audio-bridge/config`).
-- **Wireless Mode (UDP `:19850`, Opus `96–256 kbps`, 20 ms, FEC):** ~9.6× lower bandwidth than raw PCM, LAN discovery beacon on UDP `:19851`.
-- **Silence / Idle Gating (DTX):** stops audio packets after 1.5 s silence (1 Hz keepalive) and pauses Android `AudioTrack` to save battery.
-- **Lightweight Android APK (`phone-audio.apk`, ~37 KB):** CLI-built (zero Gradle/AndroidX), adaptive *Matte Graphite* / *Warm Paper* UI, live stereo L/R meter with peak hold, quick Mute, *Low latency (40 ms)* / *Smooth (80 ms)* segmented switch, and `mediaPlayback` Foreground Service.
+- **Interactive CLI Toolbox (`phone-audio`):** detached background streaming (`setsid`), live telemetry, live log viewer (`ctrl+c` returns to menu without dropping audio), safe `key=value` config (`~/.config/phone-audio-bridge/config`, `chmod 600`).
+- **Wireless Mode (UDP `:19850`, Opus `96–256 kbps`, 20 ms):** dedicated audio bitrate (`OPUS_SET_INBAND_FEC(0)` since `MediaCodec` ignores in-band FEC), `OPUS_RESET_STATE` on wake from silence, LAN discovery beacon on UDP `:19851`.
+- **LAN Security:** 6-digit PIN authentication (constant-time comparison on host, `PAB_DENY` on mismatch) + strict sender IP/port validation on Android.
+- **Silence / Idle Gating (DTX):** stops audio packets after 1.5 s silence (1 Hz keepalive), auto-pauses Android `AudioTrack` (with 600 ms packet-loss fallback), releases `WifiLock` after 10 s idle, and suppresses repeated idle log spam.
+- **Lightweight Android APK (`phone-audio.apk`, ~39 KB):** CLI-built (zero Gradle/AndroidX), adaptive *Matte Graphite* / *Warm Paper* UI, live stereo L/R meter with peak hold, quick Mute, auto-mute on headset unplug (`ACTION_AUDIO_BECOMING_NOISY`), UDP burst drain, sender-restart sequence recovery, `MulticastLock` discovery, and `mediaPlayback` Foreground Service.
 - **USB Mode (TCP `:19850` via ADB, Raw PCM 10 ms):** lossless fallback via `app_process` DEX (`~5 KB`).
 
 ## Build
@@ -30,8 +31,9 @@ phone-audio
 
 ### Direct Commands
 ```bash
-phone-audio wifi [--bg|--fg]   # start wireless udp/opus stream
+phone-audio wifi [--bg|--fg]   # start wireless udp/opus stream (PIN required by client)
 phone-audio usb  [--bg|--fg]   # start usb adb/pcm stream
+phone-audio pin [val|rotate]   # show, set, or rotate wireless auth PIN
 phone-audio logs               # tail live sender log
 phone-audio status             # print compact session state
 phone-audio stop               # stop stream and restore default sink

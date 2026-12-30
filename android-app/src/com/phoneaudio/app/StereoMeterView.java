@@ -58,6 +58,12 @@ public final class StereoMeterView extends View {
     }
 
     @Override
+    protected void onDetachedFromWindow() {
+        animating = false;
+        super.onDetachedFromWindow();
+    }
+
+    @Override
     protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
         int w = MeasureSpec.getSize(widthMeasureSpec);
         int h = Math.round(68f * density);
