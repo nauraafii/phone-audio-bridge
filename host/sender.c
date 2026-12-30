@@ -17,6 +17,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -28,6 +29,8 @@
 #define SILENCE_TIMEOUT_MS    1500U       /* 1.5 s */
 #define KEEPALIVE_INTERVAL_US 1000000ULL  /* 1 s */
 #define SILENCE_PEAK_THRESH   16          /* ~ -66 dBFS for s16le */
+#define HOST_BYE_REPEATS      3
+#define HOST_BYE_GAP_NS       10000000L   /* 10 ms */
 #define SND_BUF_BYTES         16384
 
 static volatile sig_atomic_t g_stop = 0;
@@ -50,18 +53,46 @@ static int16_t read_i16le(const uint8_t *p) {
     return (int16_t)u;
 }
 
-static int pcm_peak(const uint8_t *pcm, size_t bytes) {
-    int peak = 0;
+static int pcm_has_audio(const uint8_t *pcm, size_t bytes) {
     for (size_t i = 0; i + 1 < bytes; i += 2) {
         int s = (int)read_i16le(pcm + i);
-        if (s < 0) {
-            s = -s;
-        }
-        if (s > peak) {
-            peak = s;
+        if (s <= -SILENCE_PEAK_THRESH || s >= SILENCE_PEAK_THRESH) {
+            return 1; /* early exit on first non-silent sample */
         }
     }
-    return peak;
+    return 0;
+}
+
+static void fire_event(const char *hook_path, const char *event_name) {
+    if (!hook_path || hook_path[0] == '\0' || !event_name) {
+        return;
+    }
+    pid_t pid = fork();
+    if (pid == 0) {
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > 2) {
+                close(devnull);
+            }
+        }
+        char *const args[] = {(char *)hook_path, (char *)"_on-event", (char *)event_name, NULL};
+        execv(hook_path, args);
+        _exit(127);
+    }
+}
+
+static void send_host_bye(int udp_fd, const struct sockaddr_in *addr) {
+    const char bye[] = "PAB_HOST_BYE\n";
+    struct timespec gap = {0, HOST_BYE_GAP_NS};
+    for (int i = 0; i < HOST_BYE_REPEATS; ++i) {
+        (void)sendto(udp_fd, bye, sizeof(bye) - 1, 0, (const struct sockaddr *)addr, sizeof(*addr));
+        if (i + 1 < HOST_BYE_REPEATS) {
+            nanosleep(&gap, NULL);
+        }
+    }
 }
 
 static int read_exact(int fd, uint8_t *buf, size_t len) {
@@ -221,7 +252,8 @@ typedef struct {
 } wifi_client_t;
 
 static void drain_control(int udp_fd, wifi_client_t *cl, const char *pin,
-                          int is_idle, uint32_t *seq, uint64_t start_us, int quiet) {
+                          const char *event_hook, int is_idle, uint32_t *seq,
+                          uint64_t start_us, int quiet) {
     char buf[128];
     size_t pin_len = (pin && pin[0] != '\0') ? strlen(pin) : 0;
 
@@ -258,7 +290,8 @@ static void drain_control(int udp_fd, wifi_client_t *cl, const char *pin,
                 }
             }
 
-            int is_new = !cl->has_client ||
+            int was_connected = cl->has_client;
+            int is_new = !was_connected ||
                          cl->client_addr.sin_addr.s_addr != src.sin_addr.s_addr ||
                          cl->client_addr.sin_port != src.sin_port;
             cl->has_client = 1;
@@ -270,6 +303,9 @@ static void drain_control(int udp_fd, wifi_client_t *cl, const char *pin,
             if (!quiet && is_new) {
                 fprintf(stderr, "sender[wifi]: client connected %s:%u\n",
                         cl->client_ip, (unsigned)ntohs(src.sin_port));
+            }
+            if (!was_connected) {
+                fire_event(event_hook, "connect");
             }
             if (is_new && is_idle) {
                 uint8_t idle_pkt[PA_HEADER_BYTES];
@@ -295,6 +331,7 @@ static void drain_control(int udp_fd, wifi_client_t *cl, const char *pin,
                             cl->client_ip, (unsigned)ntohs(src.sin_port));
                 }
                 cl->has_client = 0;
+                fire_event(event_hook, "disconnect");
             }
         }
     }
@@ -348,11 +385,11 @@ static int run_usb_mode(const char *host, const char *port, int quiet) {
         }
 
         uint64_t now_us = monotonic_us();
-        int peak = pcm_peak(packet + PA_HEADER_BYTES, PA_PCM_10MS_BYTES);
+        int has_audio = pcm_has_audio(packet + PA_HEADER_BYTES, PA_PCM_10MS_BYTES);
 
         pa_header_t hdr;
         size_t send_len = 0;
-        if (peak < SILENCE_PEAK_THRESH) {
+        if (!has_audio) {
             if (silent_ms < SILENCE_TIMEOUT_MS) {
                 silent_ms += PA_USB_FRAME_MS;
             }
@@ -443,7 +480,7 @@ static int run_usb_mode(const char *host, const char *port, int quiet) {
 }
 
 static int run_wifi_mode(const char *bind_host, uint16_t port, uint16_t discovery_port,
-                         int bitrate, const char *pin, int quiet) {
+                         int bitrate, const char *pin, const char *event_hook, int quiet) {
     int udp_fd = bind_udp_socket(bind_host, port);
     if (udp_fd < 0) {
         return 1;
@@ -518,9 +555,13 @@ static int run_wifi_mode(const char *bind_host, uint16_t port, uint16_t discover
             break;
         }
 
+        while (waitpid(-1, NULL, WNOHANG) > 0) {
+            /* reap completed event hook children */
+        }
+
         uint64_t now_us = monotonic_us();
         if (pfds[1].revents & POLLIN) {
-            drain_control(udp_fd, &client, pin, is_idle, &seq, start_us, quiet);
+            drain_control(udp_fd, &client, pin, event_hook, is_idle, &seq, start_us, quiet);
             now_us = monotonic_us();
         }
 
@@ -530,6 +571,7 @@ static int run_wifi_mode(const char *bind_host, uint16_t port, uint16_t discover
                 fprintf(stderr, "sender[wifi]: client %s timed out\n", client.client_ip);
             }
             client.has_client = 0;
+            fire_event(event_hook, "disconnect");
         }
 
         if (discovery_port > 0 && (now_us - last_beacon_us) >= BEACON_INTERVAL_US) {
@@ -556,13 +598,18 @@ static int run_wifi_mode(const char *bind_host, uint16_t port, uint16_t discover
         if (pcm_off == PA_PCM_20MS_BYTES) {
             pcm_off = 0;
             now_us = monotonic_us();
-            int peak = pcm_peak(pcm_buf, PA_PCM_20MS_BYTES);
+
+            if (!client.has_client) {
+                continue; /* standby: skip silence scan and Opus encode completely */
+            }
+
+            int has_audio = pcm_has_audio(pcm_buf, PA_PCM_20MS_BYTES);
 
             int should_send = 0;
             pa_header_t hdr;
             size_t send_len = 0;
 
-            if (peak < SILENCE_PEAK_THRESH) {
+            if (!has_audio) {
                 if (silent_ms < SILENCE_TIMEOUT_MS) {
                     silent_ms += PA_WIFI_FRAME_MS;
                 }
@@ -671,6 +718,10 @@ static int run_wifi_mode(const char *bind_host, uint16_t port, uint16_t discover
         }
     }
 
+    if (client.has_client) {
+        send_host_bye(udp_fd, &client.client_addr);
+    }
+
     opus_encoder_destroy(enc);
     if (beacon_fd >= 0) close(beacon_fd);
     close(udp_fd);
@@ -682,7 +733,7 @@ static int run_wifi_mode(const char *bind_host, uint16_t port, uint16_t discover
 
 static void print_usage(const char *prog) {
     fprintf(stderr,
-            "Usage: %s [-m usb|wifi] [-H host] [-p port] [-b bitrate] [-d discovery_port] [-k pin] [-q]\n",
+            "Usage: %s [-m usb|wifi] [-H host] [-p port] [-b bitrate] [-d discovery_port] [-k pin] [-e hook] [-q]\n",
             prog);
 }
 
@@ -692,11 +743,12 @@ int main(int argc, char **argv) {
     const char *port_str = "19850";
     const char *disc_str = "19851";
     const char *pin = "";
+    const char *event_hook = "";
     int bitrate = PA_DEFAULT_BITRATE;
     int quiet = 0;
 
     int opt;
-    while ((opt = getopt(argc, argv, "m:H:p:b:d:k:qh")) != -1) {
+    while ((opt = getopt(argc, argv, "m:H:p:b:d:k:e:qh")) != -1) {
         switch (opt) {
             case 'm': mode = optarg; break;
             case 'H': host = optarg; break;
@@ -704,6 +756,7 @@ int main(int argc, char **argv) {
             case 'b': bitrate = atoi(optarg); break;
             case 'd': disc_str = optarg; break;
             case 'k': pin = optarg; break;
+            case 'e': event_hook = optarg; break;
             case 'q': quiet = 1; break;
             case 'h': print_usage(argv[0]); return 0;
             default:  print_usage(argv[0]); return 2;
@@ -753,7 +806,7 @@ int main(int argc, char **argv) {
     }
     if (strcmp(mode, "wifi") == 0) {
         return run_wifi_mode(host ? host : "0.0.0.0", (uint16_t)port_val,
-                             (uint16_t)disc_val, bitrate, pin, quiet);
+                             (uint16_t)disc_val, bitrate, pin, event_hook, quiet);
     }
 
     fprintf(stderr, "sender: unknown mode '%s' (expected usb or wifi)\n", mode);

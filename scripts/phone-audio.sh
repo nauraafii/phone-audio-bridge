@@ -220,7 +220,7 @@ stop_session() {
     rm -f "$STATE_FILE"
 }
 
-setup_virtual_sink() {
+setup_virtual_sink_standby() {
     local prev_sink module_id
     prev_sink="$(pactl get-default-sink 2>/dev/null || true)"
     if [[ -z "$prev_sink" || "$prev_sink" == "$SINK_NAME" ]]; then
@@ -228,10 +228,38 @@ setup_virtual_sink() {
     fi
     cleanup_stale_sinks
     module_id="$(pactl load-module module-null-sink "sink_name=$SINK_NAME" "sink_properties=device.description=PhoneAudio")"
-    pactl set-default-sink "$SINK_NAME"
-    move_sink_inputs "$SINK_NAME"
     SETUP_PREV_SINK="$prev_sink"
     SETUP_MODULE_ID="$module_id"
+}
+
+cmd_on_event() {
+    local ev="${1:-}"
+    read_state
+    require_cmd pactl || return 0
+    case "$ev" in
+        connect)
+            if pactl list short sinks 2>/dev/null | awk '{print $2}' | grep -qx "$SINK_NAME"; then
+                pactl set-default-sink "$SINK_NAME" >/dev/null 2>&1 || true
+                move_sink_inputs "$SINK_NAME"
+            fi
+            ;;
+        disconnect)
+            local target="$ST_PREV_SINK"
+            if [[ -z "$target" || "$target" == "$SINK_NAME" ]]; then
+                target="$(pactl list short sinks 2>/dev/null | awk -v s="$SINK_NAME" '$2 != s {print $2; exit}' || true)"
+            fi
+            if [[ -n "$target" ]]; then
+                pactl set-default-sink "$target" >/dev/null 2>&1 || true
+                move_sink_inputs "$target"
+            fi
+            ;;
+    esac
+}
+
+setup_virtual_sink() {
+    setup_virtual_sink_standby
+    pactl set-default-sink "$SINK_NAME"
+    move_sink_inputs "$SINK_NAME"
 }
 
 write_state() {
@@ -261,12 +289,12 @@ start_wifi_bg() {
         stop_session
     fi
 
-    setup_virtual_sink
+    setup_virtual_sink_standby
     (umask 077; : > "$SENDER_LOG")
 
     setsid env PA_PIN="$PIN" bash -c \
-        'pw-record --raw --target "$1" --properties "{ stream.capture.sink = true }" --rate 48000 --channels 2 --format s16 --latency 20ms - 2>>"$2" | exec "$3" -m wifi -H 0.0.0.0 -p "$4" -d "$5" -b "$6" >>"$2" 2>&1' \
-        _ "$SINK_NAME" "$SENDER_LOG" "$SENDER_BIN" "$PORT" "$DISCOVERY_PORT" "$BITRATE" \
+        'pw-record --raw --target "$1" --properties "{ stream.capture.sink = true }" --rate 48000 --channels 2 --format s16 --latency 20ms - 2>>"$2" | exec "$3" -m wifi -H 0.0.0.0 -p "$4" -d "$5" -b "$6" -e "$7" >>"$2" 2>&1' \
+        _ "$SINK_NAME" "$SENDER_LOG" "$SENDER_BIN" "$PORT" "$DISCOVERY_PORT" "$BITRATE" "$SELF_PATH" \
         </dev/null >/dev/null 2>&1 &
     local pgid=$!
 
@@ -282,8 +310,8 @@ start_wifi_bg() {
 
     local ip
     ip="$(get_lan_ip || echo 'unknown')"
-    echo "started wifi: udp ${ip}:${PORT} (discovery ${DISCOVERY_PORT}, opus $((BITRATE / 1000))k, pin=${PIN})"
-    echo "background pgid=$pgid | log: $SENDER_LOG"
+    echo "standby wifi: udp ${ip}:${PORT} (discovery ${DISCOVERY_PORT}, opus $((BITRATE / 1000))k, pin=${PIN})"
+    echo "speakers stay active until phone connects | pgid=$pgid | log: $SENDER_LOG"
 }
 
 start_usb_bg() {
@@ -337,8 +365,8 @@ start_usb_bg() {
     fi
 
     setsid bash -c \
-        'pw-record --raw --target "$1" --properties "{ stream.capture.sink = true }" --rate 48000 --channels 2 --format s16 --latency 10ms - 2>>"$2" | exec "$3" -m usb -H 127.0.0.1 -p "$4" >>"$2" 2>&1' \
-        _ "$SINK_NAME" "$SENDER_LOG" "$SENDER_BIN" "$PORT" \
+        'pw-record --raw --target "$1" --properties "{ stream.capture.sink = true }" --rate 48000 --channels 2 --format s16 --latency 10ms - 2>>"$2" | "$3" -m usb -H 127.0.0.1 -p "$4" >>"$2" 2>&1 || true; "$5" _on-event disconnect >/dev/null 2>&1 || true' \
+        _ "$SINK_NAME" "$SENDER_LOG" "$SENDER_BIN" "$PORT" "$SELF_PATH" \
         </dev/null >/dev/null 2>&1 &
     local pgid=$!
 
@@ -389,7 +417,11 @@ cmd_status() {
     read_state
     if is_session_alive; then
         mode_txt="${ST_MODE:-active}"
-        state_txt="RUNNING [$mode_txt]"
+        if [[ "$mode_txt" == "wifi" && "$sink" != "$SINK_NAME" ]]; then
+            state_txt="STANDBY [wifi]"
+        else
+            state_txt="STREAMING [$mode_txt]"
+        fi
     else
         state_txt="STOPPED"
     fi
@@ -506,11 +538,15 @@ render_header() {
 
     if is_session_alive; then
         if [[ "$ST_MODE" == "usb" ]]; then
-            state_badge="${C_GREEN}RUNNING${C_RST} [usb]"
+            state_badge="${C_GREEN}STREAMING${C_RST} [usb]"
             endpoint_txt="127.0.0.1:${ST_PORT:-$PORT}/tcp"
             codec_txt="pcm 48k s16le 10ms"
+        elif [[ "$sink" == "$SINK_NAME" ]]; then
+            state_badge="${C_GREEN}STREAMING${C_RST} [wifi]"
+            endpoint_txt="${ip}:${ST_PORT:-$PORT}/udp"
+            codec_txt="opus $((${ST_BITRATE:-$BITRATE} / 1000))k 20ms"
         else
-            state_badge="${C_GREEN}RUNNING${C_RST} [wifi]"
+            state_badge="${C_AMBER}STANDBY${C_RST} [wifi]"
             endpoint_txt="${ip}:${ST_PORT:-$PORT}/udp"
             codec_txt="opus $((${ST_BITRATE:-$BITRATE} / 1000))k 20ms"
         fi
@@ -521,7 +557,7 @@ render_header() {
     fi
 
     [[ -t 1 ]] && clear || true
-    printf "%sphone-audio-bridge v2.3%s\n" "$C_BOLD" "$C_RST"
+    printf "%sphone-audio-bridge v2.4%s\n" "$C_BOLD" "$C_RST"
     printf "%s----------------------------------------------------%s\n" "$C_DIM" "$C_RST"
     printf "  %-12s %s\n" "state" "$state_badge"
     printf "  %-12s %s  |  pin: %s%s%s\n" "endpoint" "$endpoint_txt" "$C_BOLD" "$PIN" "$C_RST"
@@ -728,6 +764,9 @@ case "${1:-menu}" in
         ;;
     install-cli)
         cmd_install_cli
+        ;;
+    _on-event)
+        cmd_on_event "${2:-}"
         ;;
     -h|--help|help)
         usage

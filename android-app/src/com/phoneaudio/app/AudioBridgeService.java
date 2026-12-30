@@ -27,6 +27,7 @@ import java.io.IOException;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetAddress;
+import java.net.PortUnreachableException;
 import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -60,9 +61,13 @@ public final class AudioBridgeService extends Service {
     private static final int CHANNELS = 2;
     private static final int FRAME_PCM_BYTES = 3840; /* 20 ms * 48 kHz * 2 ch * 2 B */
     private static final long SUB_INTERVAL_MS = 2000L;
-    private static final long CONN_TIMEOUT_MS = 6500L;
+    private static final long CONNECT_TIMEOUT_MS = 6000L;
+    private static final long CONN_TIMEOUT_MS = 5000L;
     private static final long AUTO_IDLE_MS = 600L;
     private static final long WIFI_LOCK_RELEASE_MS = 10000L;
+    private static final int TIMEOUT_ACTIVE_MS = 10;
+    private static final int TIMEOUT_IDLE_MS = 250;
+    private static final int TIMEOUT_DRAIN_MS = 1;
     private static final int MAX_BURST_DRAIN = 8;
 
     private static final byte[] MSG_BYE = "PAB_BYE\n".getBytes(StandardCharsets.US_ASCII);
@@ -515,26 +520,33 @@ public final class AudioBridgeService extends Service {
         long lostFrames = 0;
         long droppedFrames = 0;
         long bytesWindow = 0;
-        long lastStatsMs = SystemClock.elapsedRealtime();
+        long connectStartMs = SystemClock.elapsedRealtime();
+        long lastStatsMs = connectStartMs;
         long lastSubMs = 0;
         long lastRxMs = 0;
         long lastAudioRxMs = 0;
         long idleSinceMs = 0;
         long expectedSeq = -1;
+        int curTimeoutMs = -1;
         boolean connected = false;
         boolean idle = false;
         boolean paused = false;
         boolean localMuted = false;
         boolean primed = false;
         boolean authDenied = false;
+        boolean hostBye = false;
+        boolean autoStop = false;
         double kbps = 0.0;
         String error = "";
 
         try {
             serverAddr = InetAddress.getByName(host);
             socket = new DatagramSocket();
-            socket.setSoTimeout(10);
             socket.setReceiveBufferSize(65536);
+            /* Connect UDP socket so kernel filters source IP/port and reports ICMP PortUnreachable. */
+            socket.connect(serverAddr, port);
+            socket.setSoTimeout(TIMEOUT_ACTIVE_MS);
+            curTimeoutMs = TIMEOUT_ACTIVE_MS;
             if (gen != activeGen) {
                 return;
             }
@@ -554,31 +566,61 @@ public final class AudioBridgeService extends Service {
             while (running && gen == activeGen) {
                 long nowMs = SystemClock.elapsedRealtime();
                 if (nowMs - lastSubMs >= SUB_INTERVAL_MS) {
-                    socket.send(new DatagramPacket(subMsg, subMsg.length, serverAddr, port));
+                    try {
+                        socket.send(new DatagramPacket(subMsg, subMsg.length));
+                    } catch (PortUnreachableException e) {
+                        error = connected ? "Host disconnected" : "Host unreachable";
+                        hostBye = true;
+                        autoStop = true;
+                        running = false;
+                        break;
+                    }
                     lastSubMs = nowMs;
                 }
 
-                /* Receive first packet (10 ms wait), then burst-drain up to MAX_BURST_DRAIN ready packets. */
+                /* Adaptive timeout: 250 ms while idle (25x fewer CPU wakeups), 10 ms active, 1 ms drain. */
+                int firstWaitMs = (connected && idle) ? TIMEOUT_IDLE_MS : TIMEOUT_ACTIVE_MS;
                 for (int b = 0; b < MAX_BURST_DRAIN && running && gen == activeGen; b++) {
+                    int wantTimeout = (b == 0) ? firstWaitMs : TIMEOUT_DRAIN_MS;
+                    if (curTimeoutMs != wantTimeout) {
+                        socket.setSoTimeout(wantTimeout);
+                        curTimeoutMs = wantTimeout;
+                    }
                     try {
-                        socket.setSoTimeout(b == 0 ? 10 : 1);
                         pkt.setLength(rxBuf.length);
                         socket.receive(pkt);
+                    } catch (PortUnreachableException e) {
+                        error = connected ? "Host disconnected" : "Host unreachable";
+                        hostBye = true;
+                        autoStop = true;
+                        running = false;
+                        break;
                     } catch (SocketTimeoutException ignored) {
                         break;
                     }
 
-                    /* Strictly validate sender IP and port to reject spoofed LAN datagrams. */
+                    /* Strictly validate sender IP and port (defense-in-depth alongside socket.connect). */
                     if (!serverAddr.equals(pkt.getAddress()) || pkt.getPort() != port) {
                         continue;
                     }
 
                     int len = pkt.getLength();
+                    if (len >= 12 && rxBuf[0] == 'P' && rxBuf[1] == 'A' && rxBuf[2] == 'B'
+                            && rxBuf[3] == '_' && rxBuf[4] == 'H' && rxBuf[5] == 'O'
+                            && rxBuf[6] == 'S' && rxBuf[7] == 'T' && rxBuf[8] == '_'
+                            && rxBuf[9] == 'B' && rxBuf[10] == 'Y' && rxBuf[11] == 'E') {
+                        error = "Host disconnected";
+                        hostBye = true;
+                        autoStop = true;
+                        running = false;
+                        break;
+                    }
                     if (len >= 8 && rxBuf[0] == 'P' && rxBuf[1] == 'A' && rxBuf[2] == 'B'
                             && rxBuf[3] == '_' && rxBuf[4] == 'D' && rxBuf[5] == 'E'
                             && rxBuf[6] == 'N' && rxBuf[7] == 'Y') {
                         error = "Invalid PIN";
                         authDenied = true;
+                        autoStop = true;
                         running = false;
                         break;
                     }
@@ -670,12 +712,25 @@ public final class AudioBridgeService extends Service {
                     }
                 }
 
-                if (authDenied || !running) {
+                if (authDenied || hostBye || autoStop || !running) {
+                    break;
+                }
+
+                nowMs = SystemClock.elapsedRealtime();
+                if (!connected && (nowMs - connectStartMs) >= CONNECT_TIMEOUT_MS) {
+                    error = "Host unreachable";
+                    autoStop = true;
+                    running = false;
+                    break;
+                }
+                if (connected && (nowMs - lastRxMs) > CONN_TIMEOUT_MS) {
+                    error = "Connection lost";
+                    autoStop = true;
+                    running = false;
                     break;
                 }
 
                 /* Auto-pause fallback if SILENCE_START UDP packet was lost. */
-                nowMs = SystemClock.elapsedRealtime();
                 if (connected && !idle && lastAudioRxMs > 0 && (nowMs - lastAudioRxMs) > AUTO_IDLE_MS) {
                     idle = true;
                     idleSinceMs = nowMs;
@@ -763,12 +818,6 @@ public final class AudioBridgeService extends Service {
                 }
 
                 nowMs = SystemClock.elapsedRealtime();
-                if (connected && nowMs - lastRxMs > CONN_TIMEOUT_MS) {
-                    connected = false;
-                    sLevelL = 0f;
-                    sLevelR = 0f;
-                }
-
                 if (nowMs - lastStatsMs >= 1000L) {
                     double elapsedS = (nowMs - lastStatsMs) / 1000.0;
                     kbps = ((bytesWindow * 8.0) / 1000.0) / elapsedS;
@@ -788,15 +837,16 @@ public final class AudioBridgeService extends Service {
         } catch (Exception e) {
             if (gen == activeGen && running) {
                 error = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+                autoStop = true;
                 Log.e(TAG, "Bridge error", e);
             }
         } finally {
             if (activeSocket == socket) {
                 activeSocket = null;
             }
-            if (socket != null && serverAddr != null && !authDenied && !socket.isClosed()) {
+            if (socket != null && serverAddr != null && !authDenied && !hostBye && !socket.isClosed()) {
                 try {
-                    socket.send(new DatagramPacket(MSG_BYE, MSG_BYE.length, serverAddr, port));
+                    socket.send(new DatagramPacket(MSG_BYE, MSG_BYE.length));
                 } catch (IOException ignored) {
                 }
             }
@@ -827,7 +877,7 @@ public final class AudioBridgeService extends Service {
                 releaseLocks();
                 sStatus = new Status(false, false, false, false, host, port, smooth,
                         rxFrames, lostFrames, droppedFrames, 0.0, error);
-                if (authDenied) {
+                if (autoStop) {
                     stopForeground(STOP_FOREGROUND_REMOVE);
                     stopSelf();
                 }

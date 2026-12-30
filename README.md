@@ -23,10 +23,11 @@ Low-latency PipeWire-to-Android audio forwarder with **Wi-Fi (UDP + Opus + PIN a
 
 ## Features
 
-- **Interactive CLI Toolbox (`phone-audio`):** detached background streaming (`setsid`), live telemetry, live log viewer (`ctrl+c` returns to menu without dropping audio), safe `key=value` config (`~/.config/phone-audio-bridge/config`, `chmod 600`).
+- **Interactive CLI Toolbox (`phone-audio`):** detached background streaming (`setsid`), `STANDBY`/`STREAMING` live state, live log viewer (`ctrl+c` returns to menu without dropping audio), safe `key=value` config (`~/.config/phone-audio-bridge/config`, `chmod 600`).
+- **Smart Auto-Switch & Instant Disconnect (v2.4):** laptop stays on internal speakers in `STANDBY [wifi]` until phone connects, switches automatically on `Connect`, restores speakers on `Disconnect` / timeout / USB unplug; stopping host sends `3× PAB_HOST_BYE` (`< 50 ms` phone disconnect) plus `PortUnreachableException`, `5 s` loss, and `6 s` handshake timeouts.
 - **Wireless Mode (UDP `:19850`, Opus `96–256 kbps`, 20 ms):** dedicated audio bitrate (`OPUS_SET_INBAND_FEC(0)` since `MediaCodec` ignores in-band FEC), `OPUS_RESET_STATE` on wake from silence, LAN discovery beacon on UDP `:19851`.
 - **LAN Security:** 6-digit PIN authentication (constant-time comparison on host, `PAB_DENY` on mismatch) + strict sender IP/port validation on Android.
-- **Silence / Idle Gating (DTX):** stops audio packets after 1.5 s silence (1 Hz keepalive), auto-pauses Android `AudioTrack` (with 600 ms packet-loss fallback), releases `WifiLock` after 10 s idle, and suppresses repeated idle log spam.
+- **Efficiency & Silence Gating (DTX):** early-exit silence detection (skipped in standby), stops audio packets after 1.5 s silence (1 Hz keepalive), adaptive Android socket timeout (`250 ms` idle / `10 ms` active), `600 ms` auto-pause fallback, `WifiLock` released after 10 s idle, and quiet idle logs.
 - **Lightweight Android APK (`phone-audio.apk`, ~39 KB):** CLI-built (zero Gradle/AndroidX), adaptive *Matte Graphite* / *Warm Paper* UI, live stereo L/R meter with peak hold, quick Mute, auto-mute on headset unplug (`ACTION_AUDIO_BECOMING_NOISY`), UDP burst drain, sender-restart sequence recovery, `MulticastLock` discovery, and `mediaPlayback` Foreground Service.
 - **USB Mode (TCP `:19850` via ADB, Raw PCM 10 ms):** lossless fallback via `app_process` DEX (`~5 KB`).
 

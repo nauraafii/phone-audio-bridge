@@ -845,7 +845,10 @@ public final class MainActivity extends Activity {
             valBitrate.setText("—");
             valLoss.setText("—");
             if (st.error != null && !st.error.isEmpty()) {
-                hostSubtitle.setText("Error · " + st.error);
+                boolean calmReason = "Host disconnected".equals(st.error)
+                        || "Connection lost".equals(st.error)
+                        || "Host unreachable".equals(st.error);
+                hostSubtitle.setText(calmReason ? st.error : ("Error · " + st.error));
                 if (!st.error.equals(lastHandledError) && st.error.contains("PIN")) {
                     lastHandledError = st.error;
                     beginTransition();
