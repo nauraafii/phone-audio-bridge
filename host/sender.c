@@ -1,4 +1,4 @@
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 
 #include "protocol.h"
 
@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
+#include <limits.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <opus/opus.h>
@@ -16,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -63,24 +65,72 @@ static int pcm_has_audio(const uint8_t *pcm, size_t bytes) {
     return 0;
 }
 
-static void fire_event(const char *hook_path, const char *event_name) {
-    if (!hook_path || hook_path[0] == '\0' || !event_name) {
+typedef struct {
+    const char *path;
+    const char *session;
+    int event_fd;
+    unsigned long long number;
+} event_hook_t;
+
+static void fire_event(event_hook_t *hook, const char *event_name) {
+    if (!hook->path[0]) {
         return;
     }
-    pid_t pid = fork();
-    if (pid == 0) {
-        int devnull = open("/dev/null", O_RDWR);
-        if (devnull >= 0) {
-            dup2(devnull, STDIN_FILENO);
-            dup2(devnull, STDOUT_FILENO);
-            dup2(devnull, STDERR_FILENO);
-            if (devnull > 2) {
-                close(devnull);
-            }
+    /* Hooks run off the audio thread. Number transitions before dispatch so the
+       receiver can reject stale work even if children run out of order. */
+    char number[32];
+    snprintf(number, sizeof(number), "%llu", ++hook->number);
+    /* The managed CLI already has a resident routing process. Avoid spawning
+       an interpreter per transition. Keep the hook as a fallback. */
+    if (hook->event_fd >= 0) {
+        char msg[64];
+        int len = snprintf(msg, sizeof(msg), "%s %s", event_name, number);
+        if (send(hook->event_fd, msg, (size_t)len, MSG_DONTWAIT) == len) {
+            return;
         }
-        char *const args[] = {(char *)hook_path, (char *)"_on-event", (char *)event_name, NULL};
-        execv(hook_path, args);
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        fprintf(stderr, "sender[wifi]: fork hook %s failed: %s\n", event_name, strerror(errno));
+    } else if (pid == 0) {
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull < 0 || dup2(devnull, STDIN_FILENO) < 0 || dup2(devnull, STDOUT_FILENO) < 0) {
+            perror("sender[wifi]: hook redirection");
+            _exit(126);
+        }
+        closefrom(3);
+        unsetenv("PA_PIN");
+        /* With no session the NULL terminates argv after the legacy event name. */
+        char *const args[] = {(char *)hook->path, (char *)"_on-event", (char *)event_name,
+                              (char *)hook->session, number, NULL};
+        execv(hook->path, args);
+        fprintf(stderr, "sender[wifi]: exec hook %s failed: %s\n", event_name, strerror(errno));
         _exit(127);
+    }
+}
+
+static void reap_hooks(int shutdown) {
+    /* A hook may be waiting for the stop command's lock. Bound our exit wait. */
+    int retries = shutdown ? 50 : 0;
+    for (;;) {
+        int status;
+        pid_t pid = waitpid(-1, &status, WNOHANG);
+        if (pid < 0) {
+            if (errno == EINTR) continue;
+            return;
+        }
+        if (pid == 0) {
+            if (retries-- <= 0) {
+                if (shutdown) fprintf(stderr, "sender[wifi]: hook still running at shutdown\n");
+                return;
+            }
+            struct timespec gap = {0, 10000000L};
+            nanosleep(&gap, NULL);
+        } else if (WIFEXITED(status) && WEXITSTATUS(status) != 0) {
+            fprintf(stderr, "sender[wifi]: hook %ld exited with status %d\n", (long)pid, WEXITSTATUS(status));
+        } else if (WIFSIGNALED(status)) {
+            fprintf(stderr, "sender[wifi]: hook %ld killed by signal %d\n", (long)pid, WTERMSIG(status));
+        }
     }
 }
 
@@ -173,8 +223,6 @@ static int bind_udp_socket(const char *host, uint16_t port) {
         fprintf(stderr, "sender: socket(UDP) failed: %s\n", strerror(errno));
         return -1;
     }
-    int one = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
 
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
@@ -193,8 +241,10 @@ static int bind_udp_socket(const char *host, uint16_t port) {
     }
 
     int flags = fcntl(fd, F_GETFL, 0);
-    if (flags >= 0) {
-        fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        perror("sender[wifi]: cannot set nonblocking UDP");
+        close(fd);
+        return -1;
     }
     /* DSCP EF (0xB8) marks UDP audio packets for WMM Voice/Video priority on Wi-Fi routers. */
     int tos = 0xB8;
@@ -252,12 +302,12 @@ typedef struct {
 } wifi_client_t;
 
 static void drain_control(int udp_fd, wifi_client_t *cl, const char *pin,
-                          const char *event_hook, int is_idle, uint32_t *seq,
+                          event_hook_t *event_hook, int is_idle, uint32_t *seq,
                           uint64_t start_us, int quiet) {
     char buf[128];
     size_t pin_len = (pin && pin[0] != '\0') ? strlen(pin) : 0;
 
-    for (;;) {
+    while (!g_stop) {
         struct sockaddr_in src;
         socklen_t slen = sizeof(src);
         ssize_t n = recvfrom(udp_fd, buf, sizeof(buf) - 1, 0, (struct sockaddr *)&src, &slen);
@@ -481,6 +531,24 @@ static int run_usb_mode(const char *host, const char *port, int quiet) {
 
 static int run_wifi_mode(const char *bind_host, uint16_t port, uint16_t discovery_port,
                          int bitrate, const char *pin, const char *event_hook, int quiet) {
+    event_hook_t hook = {.path = event_hook, .session = getenv("PA_SESSION"), .event_fd = -1};
+    const char *event_fd = getenv("PA_EVENT_FD");
+    if (hook.session && event_fd && *event_fd && !event_fd[strspn(event_fd, "0123456789")]) {
+        long fd = strtol(event_fd, NULL, 10);
+        if (fd >= 3 && fd < INT_MAX) hook.event_fd = (int)fd;
+    }
+    if (hook.path[0]) {
+        struct stat st;
+        if (stat(hook.path, &st) != 0 || !S_ISREG(st.st_mode) || access(hook.path, X_OK) != 0) {
+            fprintf(stderr, "sender[wifi]: hook must be an executable file: %s\n", hook.path);
+            return 2;
+        }
+        if (hook.session && (!hook.session[0] || hook.session[strspn(hook.session, "0123456789")])) {
+            fprintf(stderr, "sender[wifi]: PA_SESSION must contain digits only\n");
+            return 2;
+        }
+    }
+
     int udp_fd = bind_udp_socket(bind_host, port);
     if (udp_fd < 0) {
         return 1;
@@ -535,6 +603,9 @@ static int run_wifi_mode(const char *bind_host, uint16_t port, uint16_t discover
     int logged_idle = 0;
     int exit_code = 0;
 
+    if (hook.path[0] && hook.session) {
+        fprintf(stderr, "PAB_READY %s hook=1\n", hook.session);
+    }
     send_beacon(beacon_fd, discovery_port, port, hostname);
     last_beacon_us = start_us;
 
@@ -555,13 +626,11 @@ static int run_wifi_mode(const char *bind_host, uint16_t port, uint16_t discover
             break;
         }
 
-        while (waitpid(-1, NULL, WNOHANG) > 0) {
-            /* reap completed event hook children */
-        }
+        reap_hooks(0);
 
         uint64_t now_us = monotonic_us();
         if (pfds[1].revents & POLLIN) {
-            drain_control(udp_fd, &client, pin, event_hook, is_idle, &seq, start_us, quiet);
+            drain_control(udp_fd, &client, pin, &hook, is_idle, &seq, start_us, quiet);
             now_us = monotonic_us();
         }
 
@@ -571,7 +640,7 @@ static int run_wifi_mode(const char *bind_host, uint16_t port, uint16_t discover
                 fprintf(stderr, "sender[wifi]: client %s timed out\n", client.client_ip);
             }
             client.has_client = 0;
-            fire_event(event_hook, "disconnect");
+            fire_event(&hook, "disconnect");
         }
 
         if (discovery_port > 0 && (now_us - last_beacon_us) >= BEACON_INTERVAL_US) {
@@ -720,11 +789,13 @@ static int run_wifi_mode(const char *bind_host, uint16_t port, uint16_t discover
 
     if (client.has_client) {
         send_host_bye(udp_fd, &client.client_addr);
+        fire_event(&hook, "disconnect");
     }
 
     opus_encoder_destroy(enc);
     if (beacon_fd >= 0) close(beacon_fd);
     close(udp_fd);
+    reap_hooks(1);
     if (!quiet) {
         fprintf(stderr, "sender[wifi]: stopped, total_frames=%llu\n", (unsigned long long)total_frames);
     }

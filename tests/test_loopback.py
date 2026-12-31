@@ -3,6 +3,7 @@
 
 import math
 import os
+import select
 import socket
 import stat
 import struct
@@ -113,10 +114,11 @@ def test_wifi_udp_opus_pin_and_dtx() -> None:
         event_log = os.path.join(tmpdir, "events.log")
         hook_path = os.path.join(tmpdir, "hook.sh")
         with open(hook_path, "w", encoding="utf-8") as hf:
-            hf.write(f'#!/usr/bin/env bash\necho "$1 $2" >> "{event_log}"\n')
+            hf.write(f'#!/usr/bin/env bash\necho "$*" >> "{event_log}"\n')
         os.chmod(hook_path, os.stat(hook_path).st_mode | stat.S_IXUSR)
 
         env = os.environ.copy()
+        env.pop("PA_SESSION", None)
         env["PA_PIN"] = TEST_PIN
         proc = subprocess.Popen(
             [SENDER, "-m", "wifi", "-H", "127.0.0.1", "-p", str(port), "-d", "0", "-e", hook_path, "-q"],
@@ -250,8 +252,8 @@ def test_wifi_udp_opus_pin_and_dtx() -> None:
 
             with open(event_log, "r", encoding="utf-8") as ef:
                 events = [ln.strip() for ln in ef if ln.strip()]
-            assert "_on-event connect" in events, f"missing connect event: {events}"
-            assert "_on-event disconnect" in events, f"missing disconnect event: {events}"
+            assert sorted(events) == sorted(["_on-event connect", "_on-event disconnect"] * 2), events
+            assert "PAB_READY" not in stderr, stderr
 
             print(
                 f"test_loopback[wifi]: PASS "
@@ -265,10 +267,64 @@ def test_wifi_udp_opus_pin_and_dtx() -> None:
                 proc.wait(timeout=3)
 
 
+def test_wifi_session_hooks() -> None:
+    with tempfile.TemporaryDirectory() as tmpdir, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as cli:
+        cli.settimeout(2)
+        address = ("127.0.0.1", find_free_udp_port())
+        hook = os.path.join(tmpdir, "hook.sh")
+        log = os.path.join(tmpdir, "events.log")
+        with open(hook, "w", encoding="utf-8") as hf:
+            hf.write("""#!/bin/sh
+echo "$*" >> "$EVENT_LOG"
+if [ "/proc/$$/fd/$EXTRA_FD" -ef /dev/null ]; then exit 12; fi
+if [ "$4" = 1 ]; then exit 17; fi
+""")
+        cmd = [SENDER, "-m", "wifi", "-H", address[0], "-p", str(address[1]), "-d", "0", "-e", hook, "-q"]
+        env = dict(os.environ, PA_SESSION="1234567890123456789", PA_PIN="", EVENT_LOG=log)
+
+        def assert_rejected(environment):
+            result = subprocess.run(cmd, env=environment, input=b"", capture_output=True, timeout=2)
+            assert result.returncode != 0 and b"PAB_READY" not in result.stderr, result
+
+        assert_rejected(env)  # Non-executable hook.
+        os.chmod(hook, 0o700)
+        assert_rejected(dict(env, PA_SESSION="123x"))
+        with open(os.devnull, "rb") as extra:
+            env["EXTRA_FD"] = str(extra.fileno())
+            proc = subprocess.Popen(cmd, env=env, stdin=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    pass_fds=(extra.fileno(),))
+            try:
+                assert proc.stderr and select.select([proc.stderr], [], [], 2)[0], "no readiness signal"
+                ready = proc.stderr.readline()
+                assert ready == b"PAB_READY 1234567890123456789 hook=1\n", ready
+                assert_rejected(env)  # Second sender cannot claim the same UDP port.
+                for message in (b"PAB_SUB", b"PAB_SUB", b"PAB_BYE", b"PAB_SUB"):
+                    cli.sendto(message, address)
+                    if message == b"PAB_SUB":
+                        assert cli.recv(128) == b"PAB_ACK\n"
+                _, stderr = proc.communicate(timeout=3)  # EOF while connected.
+                assert proc.returncode == 0 and b"exited with status 17" in stderr, stderr
+                assert b"status 12" not in stderr, stderr
+                assert cli.recv(128) == b"PAB_HOST_BYE\n"
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=2)
+
+        with open(log, encoding="utf-8") as ef:
+            events = sorted(ef.read().splitlines(), key=lambda line: int(line.split()[-1]))
+        assert events == [
+            f"_on-event {event} {env['PA_SESSION']} {i}"
+            for i, event in enumerate(("connect", "disconnect", "connect", "disconnect"), 1)
+        ], events
+        print("test_loopback[session]: PASS (readiness, validation, hook numbering, fd isolation, errors, EOF)")
+
+
 def main() -> int:
     if not os.path.isfile(SENDER):
         print(f"error: missing {SENDER}; run ./scripts/build.sh first", file=sys.stderr)
         return 1
+    test_wifi_session_hooks()
     test_usb_tcp()
     test_wifi_udp_opus_pin_and_dtx()
     return 0
