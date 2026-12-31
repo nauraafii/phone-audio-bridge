@@ -320,11 +320,70 @@ if [ "$4" = 1 ]; then exit 17; fi
         print("test_loopback[session]: PASS (readiness, validation, hook numbering, fd isolation, errors, EOF)")
 
 
+def test_wifi_ping_keeps_session_alive() -> None:
+    port = find_free_udp_port()
+    with tempfile.TemporaryDirectory() as tmpdir, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as cli:
+        event_log = os.path.join(tmpdir, "events.log")
+        hook_path = os.path.join(tmpdir, "hook.sh")
+        with open(hook_path, "w", encoding="utf-8") as hf:
+            hf.write(f'#!/usr/bin/env bash\necho "$2" >> "{event_log}"\n')
+        os.chmod(hook_path, 0o700)
+        env = dict(os.environ, PA_PIN="")
+        env.pop("PA_SESSION", None)
+        proc = subprocess.Popen(
+            [SENDER, "-m", "wifi", "-H", "127.0.0.1", "-p", str(port), "-d", "0", "-e", hook_path, "-q"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+        cli.settimeout(0.5)
+        try:
+            got_ack = False
+            for _ in range(30):
+                cli.sendto(b"PAB_SUB\n", ("127.0.0.1", port))
+                try:
+                    if cli.recvfrom(128)[0] == b"PAB_ACK\n":
+                        got_ack = True
+                        break
+                except socket.timeout:
+                    time.sleep(0.05)
+            assert got_ack, "initial PAB_SUB was not acknowledged"
+
+            # Keep the session alive past the 6 s subscribe timeout using PAB_PING only.
+            for _ in range(14):
+                cli.sendto(b"PAB_PING\n", ("127.0.0.1", port))
+                time.sleep(0.5)
+            # PAB_PING must not generate a downlink PAB_ACK reply.
+            cli.settimeout(0.1)
+            unexpected = None
+            try:
+                unexpected = cli.recvfrom(128)[0]
+            except socket.timeout:
+                pass
+            assert unexpected is None, f"PAB_PING must not trigger reply, got {unexpected!r}"
+            cli.sendto(b"PAB_BYE\n", ("127.0.0.1", port))
+            time.sleep(0.2)
+            assert proc.stdin is not None
+            proc.stdin.close()
+            rc = proc.wait(timeout=5)
+            assert rc == 0, f"ping sender rc={rc}"
+            with open(event_log, "r", encoding="utf-8") as ef:
+                events = [ln.strip() for ln in ef if ln.strip()]
+            assert events == ["connect", "disconnect"], events
+            print("test_loopback[ping]: PASS (keeps session >6s with zero downlink reply or extra hook)")
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=3)
+
+
 def main() -> int:
     if not os.path.isfile(SENDER):
         print(f"error: missing {SENDER}; run ./scripts/build.sh first", file=sys.stderr)
         return 1
     test_wifi_session_hooks()
+    test_wifi_ping_keeps_session_alive()
     test_usb_tcp()
     test_wifi_udp_opus_pin_and_dtx()
     return 0

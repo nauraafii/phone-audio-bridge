@@ -372,6 +372,12 @@ static void drain_control(int udp_fd, wifi_client_t *cl, const char *pin,
                 pa_pack_header(idle_pkt, &hdr);
                 (void)sendto(udp_fd, idle_pkt, PA_HEADER_BYTES, 0, (struct sockaddr *)&src, slen);
             }
+        } else if (strcmp(buf, "PAB_PING") == 0) {
+            if (cl->has_client &&
+                cl->client_addr.sin_addr.s_addr == src.sin_addr.s_addr &&
+                cl->client_addr.sin_port == src.sin_port) {
+                cl->last_sub_us = monotonic_us();
+            }
         } else if (strcmp(buf, "PAB_BYE") == 0) {
             if (cl->has_client &&
                 cl->client_addr.sin_addr.s_addr == src.sin_addr.s_addr &&

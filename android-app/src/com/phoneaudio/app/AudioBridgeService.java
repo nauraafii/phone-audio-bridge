@@ -11,8 +11,10 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.ServiceInfo;
 import android.media.AudioAttributes;
+import android.media.AudioDeviceInfo;
 import android.media.AudioFormat;
 import android.media.AudioManager;
+import android.media.AudioRouting;
 import android.media.AudioTrack;
 import android.media.MediaCodec;
 import android.media.MediaFormat;
@@ -23,6 +25,7 @@ import android.os.IBinder;
 import android.os.Looper;
 import com.phoneaudio.app.SessionWorker.Stop;
 import android.os.PowerManager;
+import android.os.Process;
 import android.os.SystemClock;
 import android.util.Log;
 
@@ -64,9 +67,12 @@ public final class AudioBridgeService extends Service {
     private static final long AUTO_IDLE_MS = 600L;
     private static final long WIFI_LOCK_RELEASE_MS = 10000L;
     private static final int TIMEOUT_ACTIVE_MS = 10;
+    private static final int TIMEOUT_FLUSH_MS = 2;
     private static final int TIMEOUT_IDLE_MS = 250;
     private static final int TIMEOUT_DRAIN_MS = 1;
     private static final int MAX_BURST_DRAIN = 8;
+    private static final long UPLINK_TICKLE_NS = 30_000_000L;
+    private static final long HEALTH_LOG_MS = 5000L;
 
 
     public static final class Status {
@@ -108,9 +114,18 @@ public final class AudioBridgeService extends Service {
         volatile float right;
     }
     private static volatile Meters meters = new Meters();
+    private static volatile boolean sMetersActive = false;
 
     public static Status getSnapshot() {
         return sStatus;
+    }
+
+    public static void setMetersActive(boolean active) {
+        sMetersActive = active;
+        if (!active) {
+            meters.left = 0f;
+            meters.right = 0f;
+        }
     }
 
     public static float getLevelL() {
@@ -128,6 +143,27 @@ public final class AudioBridgeService extends Service {
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
     private NoisyReceiver noisyReceiver;
+    private ScreenReceiver screenReceiver;
+    private volatile boolean screenInteractive = true;
+
+    private static final class ScreenReceiver extends BroadcastReceiver {
+        private final AudioBridgeService service;
+
+        ScreenReceiver(AudioBridgeService service) {
+            this.service = service;
+        }
+
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (intent == null) return;
+            String action = intent.getAction();
+            if (Intent.ACTION_SCREEN_OFF.equals(action)) {
+                service.screenInteractive = false;
+            } else if (Intent.ACTION_SCREEN_ON.equals(action)) {
+                service.screenInteractive = true;
+            }
+        }
+    }
 
     private static final class NoisyReceiver extends BroadcastReceiver {
         private final AudioBridgeService service;
@@ -234,6 +270,7 @@ public final class AudioBridgeService extends Service {
             meters = active.meters;
             acquireLocks();
             registerNoisyReceiver();
+            registerScreenReceiver();
             sStatus = new Status(true, false, false, false, host, port, smooth, 0, 0, 0, 0.0, "");
             new Thread(active, "AudioBridgeWorker").start();
         }
@@ -348,12 +385,55 @@ public final class AudioBridgeService extends Service {
         }
     }
 
+    private void registerScreenReceiver() {
+        PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+        screenInteractive = (pm == null) || pm.isInteractive();
+        if (screenReceiver != null) {
+            return;
+        }
+        screenReceiver = new ScreenReceiver(this);
+        IntentFilter filter = new IntentFilter();
+        filter.addAction(Intent.ACTION_SCREEN_OFF);
+        filter.addAction(Intent.ACTION_SCREEN_ON);
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(screenReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            registerReceiver(screenReceiver, filter);
+        }
+    }
+
+    private void unregisterScreenReceiver() {
+        if (screenReceiver != null) {
+            try {
+                unregisterReceiver(screenReceiver);
+            } catch (IllegalArgumentException ignored) {
+            }
+            screenReceiver = null;
+        }
+    }
+
+    private static String routeName(int type) {
+        switch (type) {
+            case AudioDeviceInfo.TYPE_BUILTIN_SPEAKER: return "speaker";
+            case AudioDeviceInfo.TYPE_BUILTIN_EARPIECE: return "earpiece";
+            case AudioDeviceInfo.TYPE_BLUETOOTH_A2DP: return "bt_a2dp";
+            case AudioDeviceInfo.TYPE_BLUETOOTH_SCO: return "bt_sco";
+            case AudioDeviceInfo.TYPE_WIRED_HEADSET:
+            case AudioDeviceInfo.TYPE_WIRED_HEADPHONES: return "wired";
+            case AudioDeviceInfo.TYPE_USB_HEADSET:
+            case AudioDeviceInfo.TYPE_USB_DEVICE: return "usb";
+            case -1: return "unknown";
+            default: return "type_" + type;
+        }
+    }
+
     private void stopBridge(Stop reason) {
         if (active == null) return;
         active.requestStop(reason);
         active = null;
         lastNotifText = "";
         meters = new Meters();
+        unregisterScreenReceiver();
         unregisterNoisyReceiver();
         releaseLocks();
         Status prev = sStatus;
@@ -474,6 +554,52 @@ public final class AudioBridgeService extends Service {
         long rxFrames;
         long lostFrames;
         long droppedFrames;
+        volatile int routedDeviceType = -1;
+        volatile boolean routeChanged;
+        AudioRouting.OnRoutingChangedListener routeListener;
+
+        private static final class RouteListener implements AudioRouting.OnRoutingChangedListener {
+            private final Playback session;
+
+            RouteListener(Playback session) {
+                this.session = session;
+            }
+
+            @Override
+            public void onRoutingChanged(AudioRouting router) {
+                if (router == null) return;
+                AudioDeviceInfo device = router.getRoutedDevice();
+                int type = (device != null) ? device.getType() : -1;
+                if (session.routedDeviceType == -1) {
+                    session.routedDeviceType = type;
+                } else if (type != -1 && type != session.routedDeviceType) {
+                    session.routedDeviceType = type;
+                    session.routeChanged = true;
+                }
+            }
+        }
+
+        private void attachRouteListener(AudioTrack target) {
+            routedDeviceType = -1;
+            routeChanged = false;
+            if (target == null) return;
+            AudioDeviceInfo initial = target.getRoutedDevice();
+            if (initial != null) routedDeviceType = initial.getType();
+            RouteListener listener = new RouteListener(this);
+            routeListener = listener;
+            target.addOnRoutingChangedListener(listener, service.main);
+        }
+
+        private void detachRouteListener(AudioTrack target) {
+            AudioRouting.OnRoutingChangedListener listener = routeListener;
+            routeListener = null;
+            if (target != null && listener != null) {
+                try {
+                    target.removeOnRoutingChangedListener(listener);
+                } catch (IllegalStateException ignored) {
+                }
+            }
+        }
 
         Playback(AudioBridgeService service, String host, int port, boolean smooth, String pin, int startId) {
             super(host, port, smooth, pin);
@@ -539,9 +665,15 @@ public final class AudioBridgeService extends Service {
 
         @Override
         void stream() throws IOException {
+            try {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO);
+            } catch (IllegalArgumentException | SecurityException ignored) {
+            }
+
             long bytesWindow = 0;
             long connectStartMs = SystemClock.elapsedRealtime();
             long lastStatsMs = connectStartMs;
+            long lastHealthMs = connectStartMs;
             long lastRxMs = 0;
             long lastAudioRxMs = 0;
             long idleSinceMs = 0;
@@ -559,6 +691,7 @@ public final class AudioBridgeService extends Service {
             // effective limit separately and respect the device minimum.
             int trackMinBytes = minimumTrackBytes();
             track = createAudioTrack(trackMinBytes);
+            attachRouteListener(track);
             int bufferFrames = -1;
             boolean previousProfile = smooth;
             int extraFrames = 0;
@@ -568,8 +701,13 @@ public final class AudioBridgeService extends Service {
             int pcmOffset = 0;
             int pcmLength = 0;
             long maxAudioGapMs = 0;
+            long healthMaxGapMs = 0;
+            int healthUnderruns = 0;
+            int pingsWindow = 0;
+            int healthPings = 0;
 
             byte[] rxBuf = new byte[HEADER_BYTES + MAX_PAYLOAD];
+            byte[] opusScratch = new byte[MAX_PAYLOAD];
             byte[] pcmBuf = new byte[FRAME_PCM_BYTES * 2];
             DatagramPacket pkt = new DatagramPacket(rxBuf, rxBuf.length);
             MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
@@ -590,8 +728,10 @@ public final class AudioBridgeService extends Service {
                     track.setBufferSizeInFrames(configuredFrames);
                     bufferFrames = targetFrames;
                 }
-                /* Adaptive timeout: 250 ms idle, 10 ms active, 1 ms drain. */
-                int firstWaitMs = (connected && idle) ? TIMEOUT_IDLE_MS : TIMEOUT_ACTIVE_MS;
+                /* Adaptive timeout: 250 ms idle, 2 ms PCM flush, 10 ms active, 1 ms drain. */
+                int firstWaitMs = (connected && idle) ? TIMEOUT_IDLE_MS
+                        : (pcmOffset < pcmLength) ? TIMEOUT_FLUSH_MS
+                        : TIMEOUT_ACTIVE_MS;
                 for (int b = 0; b < MAX_BURST_DRAIN && running(); b++) {
                     int wantTimeout = (b == 0) ? firstWaitMs : TIMEOUT_DRAIN_MS;
                     if (!receive(pkt, wantTimeout)) break;
@@ -654,9 +794,7 @@ public final class AudioBridgeService extends Service {
                     } else if ((flags & FLAG_KEEPALIVE) != 0) {
                         if (idle) jitter.startAfterControl(seq);
                     } else {
-                        byte[] copy = new byte[payloadLen];
-                        System.arraycopy(rxBuf, HEADER_BYTES, copy, 0, payloadLen);
-                        if (!jitter.offer(seq, copy, maxFrames)) continue;
+                        if (!jitter.offerCopy(seq, rxBuf, HEADER_BYTES, payloadLen, maxFrames)) continue;
                         rxFrames++;
                         if (idle) {
                             idle = false;
@@ -667,13 +805,38 @@ public final class AudioBridgeService extends Service {
                             }
                         }
                         if (lastAudioRxMs > 0 && lastRxMs - lastAudioRxMs <= AUTO_IDLE_MS) {
-                            maxAudioGapMs = Math.max(maxAudioGapMs, lastRxMs - lastAudioRxMs);
+                            long gap = lastRxMs - lastAudioRxMs;
+                            if (gap > maxAudioGapMs) maxAudioGapMs = gap;
+                            if (gap > healthMaxGapMs) healthMaxGapMs = gap;
                         }
                         lastAudioRxMs = lastRxMs;
                     }
                 }
 
                 if (!running()) break;
+
+                if (routeChanged) {
+                    routeChanged = false;
+                    jitter.clear();
+                    pcmOffset = 0;
+                    pcmLength = 0;
+                    primed = false;
+                    extraFrames = 0;
+                    if (codecHasInput) {
+                        codec.flush();
+                        codecInput = -1;
+                        codecHasInput = false;
+                    }
+                    if (!paused) {
+                        track.pause();
+                        track.flush();
+                        paused = true;
+                    }
+                    lastUnderruns = track.getUnderrunCount();
+                    lastBufferChangeMs = SystemClock.elapsedRealtime();
+                    Log.i(TAG, "Audio route changed: " + routeName(routedDeviceType)
+                            + " (screenOn=" + service.screenInteractive + ")");
+                }
 
                 long nowMs = SystemClock.elapsedRealtime();
                 long receiveGapMs = nowMs - lastRxMs;
@@ -737,6 +900,13 @@ public final class AudioBridgeService extends Service {
                     wifiReleased = true;
                 }
 
+                if (connected && !idle && !muted && !service.screenInteractive) {
+                    if (maybeSendUplinkTickle(System.nanoTime(), UPLINK_TICKLE_NS)) {
+                        pingsWindow++;
+                        healthPings++;
+                    }
+                }
+
                 if (!primed && jitter.size() >= targetFrames) {
                     primed = true;
                 }
@@ -744,13 +914,13 @@ public final class AudioBridgeService extends Service {
                 while (primed && jitter.size() > 0 && pcmOffset == pcmLength) {
                     if (codecInput < 0) codecInput = codec.dequeueInputBuffer(0);
                     if (codecInput < 0) break;
-                    byte[] opusData = jitter.poll(nowMs, smoothProfile ? 20 : 0);
-                    if (opusData == null) break;
+                    int opusLen = jitter.pollInto(nowMs, smoothProfile ? 20 : 0, opusScratch);
+                    if (opusLen < 0) break;
                     ByteBuffer inBuf = codec.getInputBuffer(codecInput);
                     if (inBuf != null) {
                         inBuf.clear();
-                        inBuf.put(opusData);
-                        codec.queueInputBuffer(codecInput, 0, opusData.length, ptsUs, 0);
+                        inBuf.put(opusScratch, 0, opusLen);
+                        codec.queueInputBuffer(codecInput, 0, opusLen, ptsUs, 0);
                         codecHasInput = true;
                         ptsUs += 20000L;
                     }
@@ -783,9 +953,11 @@ public final class AudioBridgeService extends Service {
                         int wrote = track.write(pcmBuf, pcmOffset, pcmLength - pcmOffset,
                                 AudioTrack.WRITE_NON_BLOCKING);
                         if (wrote == AudioTrack.ERROR_DEAD_OBJECT) {
+                            detachRouteListener(track);
                             track.release();
                             track = null;
                             track = createAudioTrack(trackMinBytes);
+                            attachRouteListener(track);
                             bufferFrames = -1;
                             lastUnderruns = track.getUnderrunCount();
                             paused = true;
@@ -806,7 +978,9 @@ public final class AudioBridgeService extends Service {
                             if (pcmBuf.length < info.size) pcmBuf = new byte[info.size];
                             outBuf.position(info.offset);
                             outBuf.get(pcmBuf, 0, info.size);
-                            updateMeters(meters, pcmBuf, info.size, false);
+                            if (sMetersActive) {
+                                updateMeters(meters, pcmBuf, info.size, false);
+                            }
                             pcmOffset = 0;
                             pcmLength = info.size;
                         }
@@ -827,9 +1001,15 @@ public final class AudioBridgeService extends Service {
                     lastUnderruns = underruns;
                     if (!paused && underrunDelta > 0) {
                         lastUnderrunMs = nowMs;
-                        Log.d(TAG, "Playback underruns=" + underrunDelta + ", largest arrival gap="
-                                + maxAudioGapMs + " ms, buffer=" + track.getBufferSizeInFrames()
-                                + " frames, late/lost=" + jitter.lost + ", queue drops=" + jitter.dropped);
+                        healthUnderruns += underrunDelta;
+                        Log.d(TAG, "Playback underruns=" + underrunDelta
+                                + ", largest arrival gap=" + maxAudioGapMs + " ms"
+                                + ", buffer=" + track.getBufferSizeInFrames() + " frames"
+                                + ", late/lost=" + jitter.lost
+                                + ", queue drops=" + jitter.dropped
+                                + ", screenOn=" + service.screenInteractive
+                                + ", route=" + routeName(routedDeviceType)
+                                + ", pings=" + pingsWindow);
                         if (smoothProfile && extraFrames < MAX_TRACK_PACKET_FRAMES - 4
                                 && nowMs - lastBufferChangeMs >= 5000L) {
                             extraFrames++;
@@ -841,6 +1021,23 @@ public final class AudioBridgeService extends Service {
                         lastBufferChangeMs = nowMs;
                     }
                     maxAudioGapMs = 0;
+                    pingsWindow = 0;
+                    if (nowMs - lastHealthMs >= HEALTH_LOG_MS) {
+                        if (connected && !idle && !paused) {
+                            Log.d(TAG, "Stream health screenOn=" + service.screenInteractive
+                                    + ", route=" + routeName(routedDeviceType)
+                                    + ", maxGap=" + healthMaxGapMs + " ms"
+                                    + ", underruns=" + healthUnderruns
+                                    + ", buffer=" + track.getBufferSizeInFrames() + " frames"
+                                    + ", late/lost=" + jitter.lost
+                                    + ", drops=" + jitter.dropped
+                                    + ", pings=" + healthPings);
+                        }
+                        lastHealthMs = nowMs;
+                        healthMaxGapMs = 0;
+                        healthUnderruns = 0;
+                        healthPings = 0;
+                    }
                     lostFrames = jitter.lost;
                     droppedFrames = jitter.dropped;
 
@@ -871,7 +1068,10 @@ public final class AudioBridgeService extends Service {
             try {
                 if (codec != null) codec.release();
             } finally {
-                if (track != null) track.release();
+                if (track != null) {
+                    detachRouteListener(track);
+                    track.release();
+                }
             }
         }
     }

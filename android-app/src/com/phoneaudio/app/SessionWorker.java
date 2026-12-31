@@ -29,6 +29,7 @@ abstract class SessionWorker implements Runnable {
     }
 
     private static final byte[] BYE = "PAB_BYE\n".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] PING = "PAB_PING\n".getBytes(StandardCharsets.US_ASCII);
     private static final ScheduledExecutorService WATCHDOG =
             Executors.newSingleThreadScheduledExecutor(new WatchdogFactory());
 
@@ -45,11 +46,13 @@ abstract class SessionWorker implements Runnable {
     volatile boolean smooth;
     boolean connected;
     private final byte[] subscribe;
+    private final DatagramPacket pingPacket = new DatagramPacket(PING, PING.length);
     private final AtomicReference<Stop> stop = new AtomicReference<>();
     private volatile DatagramSocket socket;
     private InetAddress address;
     private volatile Thread worker;
     private long lastSubNs;
+    private long lastUplinkNs;
     private boolean subscribed;
     private boolean probeRequested;
     private int timeout;
@@ -97,6 +100,12 @@ abstract class SessionWorker implements Runnable {
         boolean ready = false;
         try {
             replacement.setReceiveBufferSize(65536);
+            try {
+                // DSCP EF (0xB8) marks uplink packets for WMM AC_VO priority.
+                replacement.setTrafficClass(0xB8);
+            } catch (SocketException ignored) {
+                // Some restricted interfaces ignore IP_TOS; proceed normally.
+            }
             replacement.connect(address, port);
             if (previous != null) sendSubscribe(replacement, System.nanoTime());
             ready = true;
@@ -112,7 +121,23 @@ abstract class SessionWorker implements Runnable {
         target.send(new DatagramPacket(subscribe, subscribe.length));
         probeRequested = false;
         lastSubNs = now;
+        lastUplinkNs = now;
         subscribed = true;
+    }
+
+    /** Sends a tiny uplink tickle (no host reply) to prevent Wi-Fi PSM deep sleep. */
+    final boolean maybeSendUplinkTickle(long nowNs, long intervalNs) {
+        DatagramSocket current = socket;
+        if (!connected || !running() || current == null || current.isClosed()) return false;
+        if (intervalNs > 0 && nowNs - lastUplinkNs < intervalNs) return false;
+        try {
+            pingPacket.setLength(PING.length);
+            current.send(pingPacket);
+            lastUplinkNs = nowNs;
+            return true;
+        } catch (IOException ignored) {
+            return false;
+        }
     }
 
     /** Returns false on timeout, a transient socket failure, or terminal control. */

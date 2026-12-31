@@ -140,6 +140,45 @@ public final class SessionStopTest {
         }
     }
 
+    private static void testUplinkTickle(DatagramSocket host) throws Exception {
+        final CountDownLatch ack = new CountDownLatch(1);
+        final CountDownLatch done = new CountDownLatch(1);
+        final boolean[] results = new boolean[3];
+        SessionWorker client = new SessionWorker("127.0.0.1", host.getLocalPort(), false, "") {
+            @Override void stream() throws IOException {
+                DatagramPacket packet = new DatagramPacket(new byte[64], 64);
+                assert receive(packet, 200) && connected;
+                ack.countDown();
+                long now = System.nanoTime();
+                // Right after subscribe, a 500 ms interval must throttle the tickle.
+                results[0] = maybeSendUplinkTickle(now, 500_000_000L);
+                // Advancing past the interval sends exactly one PAB_PING.
+                results[1] = maybeSendUplinkTickle(now + 600_000_000L, 500_000_000L);
+                results[2] = maybeSendUplinkTickle(now + 700_000_000L, 500_000_000L);
+                while (running()) receive(packet, 100);
+            }
+
+            @Override void finished(String error) {
+                assert "".equals(error) : error;
+                done.countDown();
+            }
+        };
+        Thread t = new Thread(client);
+        t.setDaemon(true);
+        t.start();
+        SocketAddress peer = respond(host, "PAB_ACK\n");
+        assert ack.await(1, TimeUnit.SECONDS);
+        DatagramPacket ping = read(host);
+        assert peer.equals(ping.getSocketAddress()) && "PAB_PING\n".equals(body(ping));
+        client.requestStop(SessionWorker.Stop.USER);
+        for (int i = 0; i < 3; i++) {
+            DatagramPacket bye = read(host);
+            assert peer.equals(bye.getSocketAddress()) && "PAB_BYE\n".equals(body(bye));
+        }
+        assert done.await(1, TimeUnit.SECONDS);
+        assert !results[0] && results[1] && !results[2] : "tickle interval mismatch";
+    }
+
     public static void main(String[] args) throws Exception {
         if (!SessionStopTest.class.desiredAssertionStatus()) throw new IllegalStateException("Use -ea");
         recoverFromClosedPort();
@@ -158,6 +197,7 @@ public final class SessionStopTest {
             // shorter than the regular 2 s renewal. It uses the same socket.
             assert peer.equals(respond(host, "PAB_HOST_BYE\n"));
             ended.checkExit("Host disconnected");
+            testUplinkTickle(host);
             host.setSoTimeout(100);
             try {
                 read(host);

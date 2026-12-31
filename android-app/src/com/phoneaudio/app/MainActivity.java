@@ -18,7 +18,9 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.os.SystemClock;
+import android.provider.Settings;
 import android.text.InputType;
 import android.transition.AutoTransition;
 import android.transition.TransitionManager;
@@ -358,6 +360,24 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private static final class BatteryHintClickListener implements View.OnClickListener {
+        private final MainActivity activity;
+
+        BatteryHintClickListener(MainActivity activity) {
+            this.activity = activity;
+        }
+
+        @Override
+        public void onClick(View v) {
+            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+            try {
+                Intent intent = new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS);
+                activity.startActivity(intent);
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
     private SharedPreferences prefs;
     private Palette palette;
     private ScrollView scrollView;
@@ -372,6 +392,7 @@ public final class MainActivity extends Activity {
     private Button actionBtn;
     private Button muteBtn;
     private SegmentedSwitchView profileSwitch;
+    private TextView batteryHint;
     private LinearLayout discoveredBox;
     private TextView manualHeader;
     private LinearLayout manualPanel;
@@ -379,6 +400,7 @@ public final class MainActivity extends Activity {
     private EditText portInput;
     private EditText pinInput;
     private boolean manualExpanded = false;
+    private boolean resumed = false;
     private boolean lastRunningState = false;
     private int lastActionVisual = -1; /* 0=connect, 1=disconnect */
     private int lastMuteVisual = -1;   /* 0=normal, 1=muted */
@@ -420,13 +442,21 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
-        startDiscovery();
+        resumed = true;
+        AudioBridgeService.setMetersActive(true);
+        updateBatteryHint();
+        AudioBridgeService.Status st = AudioBridgeService.getSnapshot();
+        if (!st.running || !st.connected) {
+            startDiscovery();
+        }
         meterView.wake();
         uiHandler.post(statusPoller);
     }
 
     @Override
     protected void onPause() {
+        resumed = false;
+        AudioBridgeService.setMetersActive(false);
         uiHandler.removeCallbacks(statusPoller);
         stopDiscovery();
         super.onPause();
@@ -648,9 +678,22 @@ public final class MainActivity extends Activity {
         profileSwitch.setOnSelectionChangedListener(new ProfileListener(this));
         LinearLayout.LayoutParams swLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(48));
-        swLp.bottomMargin = dp(24);
+        swLp.bottomMargin = dp(12);
         profileSwitch.setLayoutParams(swLp);
         rootLayout.addView(profileSwitch);
+
+        batteryHint = text("Battery: Restricted · Tap to allow background audio", 12, palette.accent, false);
+        batteryHint.setBackground(rippleBox(palette.surface, palette.hairline, 10));
+        batteryHint.setPadding(dp(12), dp(10), dp(12), dp(10));
+        batteryHint.setClickable(true);
+        batteryHint.setOnClickListener(new BatteryHintClickListener(this));
+        LinearLayout.LayoutParams bhLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        bhLp.bottomMargin = dp(16);
+        batteryHint.setLayoutParams(bhLp);
+        batteryHint.setVisibility(View.GONE);
+        rootLayout.addView(batteryHint);
+        updateBatteryHint();
 
         /* 5. Discovered Laptops (LAN) */
         TextView discTitle = text("On this network", 12, palette.textMuted, false);
@@ -823,9 +866,23 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private void updateBatteryHint() {
+        if (batteryHint == null) {
+            return;
+        }
+        PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+        boolean unrestricted = (pm == null) || pm.isIgnoringBatteryOptimizations(getPackageName());
+        batteryHint.setVisibility(unrestricted ? View.GONE : View.VISIBLE);
+    }
+
     private void renderStatus() {
         pruneStaleDiscovered();
         AudioBridgeService.Status st = AudioBridgeService.getSnapshot();
+        if (st.running && st.connected) {
+            stopDiscovery();
+        } else if (resumed) {
+            startDiscovery();
+        }
         boolean smoothSelected = st.running ? st.smooth : (profileSwitch.getSelectedIndex() == 1);
         valBuffer.setText(smoothSelected ? "80–120 ms" : "40 ms");
 
