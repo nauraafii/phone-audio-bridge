@@ -827,7 +827,7 @@ public final class MainActivity extends Activity {
         pruneStaleDiscovered();
         AudioBridgeService.Status st = AudioBridgeService.getSnapshot();
         boolean smoothSelected = st.running ? st.smooth : (profileSwitch.getSelectedIndex() == 1);
-        valBuffer.setText(smoothSelected ? "80 ms" : "40 ms");
+        valBuffer.setText(smoothSelected ? "80–120 ms" : "40 ms");
 
         if (st.running != lastRunningState) {
             beginTransition();
@@ -890,7 +890,7 @@ public final class MainActivity extends Activity {
 
         if (!st.connected) {
             setDotColor(palette.accent);
-            statusLabel.setText("Connecting");
+            statusLabel.setText("Reconnecting".equals(st.error) ? st.error : "Connecting");
             statusLabel.setTextColor(palette.accent);
             valBitrate.setText("—");
             valLoss.setText("—");

@@ -6,6 +6,7 @@ import java.net.DatagramSocket;
 import java.net.InetAddress;
 import java.net.PortUnreachableException;
 import java.net.SocketTimeoutException;
+import java.net.SocketException;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -46,6 +47,7 @@ abstract class SessionWorker implements Runnable {
     private final byte[] subscribe;
     private final AtomicReference<Stop> stop = new AtomicReference<>();
     private volatile DatagramSocket socket;
+    private InetAddress address;
     private volatile Thread worker;
     private long lastSubNs;
     private boolean subscribed;
@@ -88,29 +90,62 @@ abstract class SessionWorker implements Runnable {
         probeRequested = true;
     }
 
-    /** Returns false on timeout or terminal control. The socket filters the peer. */
-    final boolean receive(DatagramPacket packet, int waitMs) throws IOException {
-        long now = System.nanoTime();
-        if (probeRequested || !subscribed || now - lastSubNs >= 2_000_000_000L) {
-            socket.send(new DatagramPacket(subscribe, subscribe.length));
-            probeRequested = false;
-            lastSubNs = now;
-            subscribed = true;
-        }
-        if (timeout != waitMs) {
-            socket.setSoTimeout(waitMs);
-            timeout = waitMs;
-        }
-        packet.setLength(packet.getData().length);
+    final void reopenSocket() throws IOException {
+        // Bind the replacement before closing the old one so their ports differ.
+        DatagramSocket previous = socket;
+        DatagramSocket replacement = new DatagramSocket();
+        boolean ready = false;
         try {
+            replacement.setReceiveBufferSize(65536);
+            replacement.connect(address, port);
+            if (previous != null) sendSubscribe(replacement, System.nanoTime());
+            ready = true;
+        } finally {
+            if (!ready) replacement.close();
+        }
+        socket = replacement;
+        if (previous != null) previous.close();
+        timeout = 0;
+    }
+
+    private void sendSubscribe(DatagramSocket target, long now) throws IOException {
+        target.send(new DatagramPacket(subscribe, subscribe.length));
+        probeRequested = false;
+        lastSubNs = now;
+        subscribed = true;
+    }
+
+    /** Returns false on timeout, a transient socket failure, or terminal control. */
+    final boolean receive(DatagramPacket packet, int waitMs) throws IOException {
+        try {
+            long now = System.nanoTime();
+            if (probeRequested || !subscribed || now - lastSubNs >= 2_000_000_000L) {
+                sendSubscribe(socket, now);
+            }
+            if (timeout != waitMs) {
+                socket.setSoTimeout(waitMs);
+                timeout = waitMs;
+            }
+            packet.setLength(packet.getData().length);
             socket.receive(packet);
         } catch (SocketTimeoutException ignored) {
+            return false;
+        } catch (SocketException error) {
+            if (!running()) return false;
+            if (!connected) throw error;
+            // A network outage or ICMP from a restarting host is provisional.
+            // Keep the established session until its liveness deadline.
+            try {
+                Thread.sleep(Math.min(waitMs, 50));
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
             return false;
         }
         if (packet.getLength() > 0 && packet.getData()[0] == 'P') {
             String control = new String(packet.getData(), 0, packet.getLength(), StandardCharsets.US_ASCII);
-            if ("PAB_DENY\n".equals(control)) stop.set(Stop.DENIED);
-            if ("PAB_HOST_BYE\n".equals(control)) stop.set(Stop.HOST_BYE);
+            if ("PAB_DENY\n".equals(control)) stop.compareAndSet(null, Stop.DENIED);
+            if ("PAB_HOST_BYE\n".equals(control)) stop.compareAndSet(null, Stop.HOST_BYE);
             if (!"PAB_ACK\n".equals(control)) return false;
             connected = true;
         }
@@ -122,11 +157,9 @@ abstract class SessionWorker implements Runnable {
         worker = Thread.currentThread();
         String error = "";
         try {
-            InetAddress address = InetAddress.getByName(host);
+            address = InetAddress.getByName(host);
             if (!running()) return;
-            socket = new DatagramSocket();
-            socket.setReceiveBufferSize(65536);
-            socket.connect(address, port);
+            reopenSocket();
             if (running()) stream();
         } catch (PortUnreachableException e) {
             stop.compareAndSet(null, Stop.LOST);

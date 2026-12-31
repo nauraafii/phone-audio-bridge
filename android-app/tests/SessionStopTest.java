@@ -116,8 +116,33 @@ public final class SessionStopTest {
         fresh.checkExit("");
     }
 
+    private static void recoverFromClosedPort() throws Exception {
+        InetAddress loopback = InetAddress.getByName("127.0.0.1");
+        int port;
+        Client client;
+        SocketAddress peer;
+        try (DatagramSocket host = new DatagramSocket(0, loopback)) {
+            port = host.getLocalPort();
+            host.setSoTimeout(1200);
+            client = new Client(host, 10, true);
+            peer = respond(host, "PAB_ACK\n");
+            assert client.ack.await(1, TimeUnit.SECONDS);
+            assert peer.equals(read(host).getSocketAddress());
+        }
+        // Leave the port closed through at least one scheduled renewal. Linux
+        // reports an ICMP port-unreachable on the connected client's socket.
+        Thread.sleep(2500);
+        assert client.running() : "An established session must survive transient ICMP";
+        try (DatagramSocket host = new DatagramSocket(port, loopback)) {
+            host.setSoTimeout(3500);
+            assert peer.equals(respond(host, "PAB_HOST_BYE\n"));
+            client.checkExit("Host disconnected");
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         if (!SessionStopTest.class.desiredAssertionStatus()) throw new IllegalStateException("Use -ea");
+        recoverFromClosedPort();
         try (DatagramSocket host = new DatagramSocket(0, InetAddress.getByName("127.0.0.1"))) {
             host.setSoTimeout(1200);
             reconnect(host);
