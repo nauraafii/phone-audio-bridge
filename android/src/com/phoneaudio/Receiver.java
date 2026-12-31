@@ -6,6 +6,7 @@ import android.media.AudioTrack;
 import android.net.LocalServerSocket;
 import android.net.LocalSocket;
 import android.os.Build;
+import android.os.Process;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -80,9 +81,14 @@ public final class Receiver {
     }
 
     public static void main(String[] args) {
+        try {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO);
+        } catch (IllegalArgumentException | SecurityException ignored) {
+        }
         LocalServerSocket server = null;
         LocalSocket client = null;
         AudioTrack track = null;
+        int exitCode = 0;
 
         try {
             server = new LocalServerSocket(SOCKET_NAME);
@@ -151,6 +157,18 @@ public final class Receiver {
                 int written = 0;
                 while (written < payloadLen) {
                     int w = track.write(payload, written, payloadLen - written);
+                    if (w == AudioTrack.ERROR_DEAD_OBJECT) {
+                        try {
+                            track.stop();
+                        } catch (RuntimeException ignored) {
+                        }
+                        track.release();
+                        track = createAudioTrack();
+                        track.play();
+                        paused = false;
+                        System.err.println("receiver: recreated AudioTrack after route change");
+                        break;
+                    }
                     if (w <= 0) {
                         throw new IOException("AudioTrack.write returned " + w);
                     }
@@ -163,7 +181,7 @@ public final class Receiver {
                     + " dropped=" + dropped + " gaps=" + gaps);
         } catch (IOException e) {
             System.err.println("receiver: I/O error: " + e.getMessage());
-            System.exit(1);
+            exitCode = 1;
         } finally {
             if (track != null) {
                 try {
@@ -185,5 +203,7 @@ public final class Receiver {
                 }
             }
         }
+        /* Exit explicitly so Android app_process binder/audio threads do not linger. */
+        System.exit(exitCode);
     }
 }

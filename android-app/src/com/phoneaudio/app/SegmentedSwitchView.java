@@ -37,8 +37,7 @@ public final class SegmentedSwitchView extends View {
     private final RectF rect = new RectF();
     private final float density;
 
-    private String labelLeft = "Low latency · 40 ms";
-    private String labelRight = "Smooth · 80 ms";
+    private String[] labels = new String[]{"Low · 40ms", "Smooth · 80ms"};
     private int selectedIndex = 0;
     private float thumbPos = 0f;
     private int activeTextColor = 0xFFFFFFFF;
@@ -59,8 +58,25 @@ public final class SegmentedSwitchView extends View {
     }
 
     public void setLabels(String left, String right) {
-        labelLeft = left;
-        labelRight = right;
+        labels = new String[]{left, right};
+        if (selectedIndex >= labels.length) {
+            selectedIndex = labels.length - 1;
+            thumbPos = selectedIndex;
+        }
+        textPaint.setTextSize(13f * density);
+        invalidate();
+    }
+
+    public void setLabels(String[] items) {
+        if (items == null || items.length < 2) {
+            return;
+        }
+        labels = items;
+        if (selectedIndex >= labels.length) {
+            selectedIndex = labels.length - 1;
+            thumbPos = selectedIndex;
+        }
+        textPaint.setTextSize((labels.length >= 3 ? 11.5f : 13f) * density);
         invalidate();
     }
 
@@ -82,7 +98,8 @@ public final class SegmentedSwitchView extends View {
     }
 
     public void setSelectedIndex(int index, boolean animate) {
-        int clamped = index <= 0 ? 0 : 1;
+        int maxIdx = labels.length - 1;
+        int clamped = index <= 0 ? 0 : (index >= maxIdx ? maxIdx : index);
         if (clamped == selectedIndex && !animate) {
             thumbPos = clamped;
             invalidate();
@@ -123,7 +140,10 @@ public final class SegmentedSwitchView extends View {
     @Override
     public boolean onTouchEvent(MotionEvent event) {
         if (event.getAction() == MotionEvent.ACTION_UP) {
-            int next = event.getX() < (getWidth() * 0.5f) ? 0 : 1;
+            float segW = Math.max(1f, getWidth() / (float) labels.length);
+            int next = (int) (event.getX() / segW);
+            if (next < 0) next = 0;
+            if (next >= labels.length) next = labels.length - 1;
             if (next != selectedIndex) {
                 performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
                 setSelectedIndex(next, true);
@@ -155,18 +175,17 @@ public final class SegmentedSwitchView extends View {
         canvas.drawRoundRect(rect, outerR, outerR, bgPaint);
         canvas.drawRoundRect(rect, outerR, outerR, borderPaint);
 
-        float halfW = (w - pad * 2f) * 0.5f;
-        float tx = pad + halfW * thumbPos;
-        rect.set(tx, pad, tx + halfW, h - pad);
+        float segW = (w - pad * 2f) / labels.length;
+        float tx = pad + segW * thumbPos;
+        rect.set(tx, pad, tx + segW, h - pad);
         canvas.drawRoundRect(rect, innerR, innerR, thumbPaint);
 
         Paint.FontMetrics fm = textPaint.getFontMetrics();
         float cy = (h - fm.ascent - fm.descent) * 0.5f;
 
-        textPaint.setColor(selectedIndex == 0 ? activeTextColor : inactiveTextColor);
-        canvas.drawText(labelLeft, pad + halfW * 0.5f, cy, textPaint);
-
-        textPaint.setColor(selectedIndex == 1 ? activeTextColor : inactiveTextColor);
-        canvas.drawText(labelRight, pad + halfW * 1.5f, cy, textPaint);
+        for (int i = 0; i < labels.length; i++) {
+            textPaint.setColor(selectedIndex == i ? activeTextColor : inactiveTextColor);
+            canvas.drawText(labels[i], pad + segW * (i + 0.5f), cy, textPaint);
+        }
     }
 }

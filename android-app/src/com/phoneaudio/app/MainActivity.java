@@ -54,6 +54,7 @@ public final class MainActivity extends Activity {
     private static final String KEY_PORT = "port";
     private static final String KEY_PIN = "pin";
     private static final String KEY_SMOOTH = "smooth";
+    private static final String KEY_PROFILE = "profile";
     private static final int DISCOVERY_PORT = 19851;
     private static final long DISCOVERY_TTL_MS = 8000L;
     private static final int REQ_NOTIF = 101;
@@ -211,8 +212,8 @@ public final class MainActivity extends Activity {
             } else {
                 String host = activity.hostInput.getText().toString().trim();
                 int port = activity.parsePort(activity.portInput.getText().toString().trim());
-                boolean smooth = activity.profileSwitch.getSelectedIndex() == 1;
-                activity.connectTo(host, port, smooth);
+                int profile = activity.profileSwitch.getSelectedIndex();
+                activity.connectTo(host, port, profile);
             }
         }
     }
@@ -261,12 +262,16 @@ public final class MainActivity extends Activity {
 
         @Override
         public void onSelectionChanged(int index) {
-            boolean smooth = (index == 1);
-            activity.prefs.edit().putBoolean(KEY_SMOOTH, smooth).apply();
+            boolean smooth = (index == AudioBridgeService.PROFILE_SMOOTH);
+            activity.prefs.edit()
+                    .putInt(KEY_PROFILE, index)
+                    .putBoolean(KEY_SMOOTH, smooth)
+                    .apply();
             AudioBridgeService.Status st = AudioBridgeService.getSnapshot();
             if (st.running && !st.host.isEmpty()) {
                 Intent intent = new Intent(activity, AudioBridgeService.class);
                 intent.setAction(AudioBridgeService.ACTION_PROFILE);
+                intent.putExtra(AudioBridgeService.EXTRA_PROFILE, index);
                 intent.putExtra(AudioBridgeService.EXTRA_SMOOTH, smooth);
                 activity.startService(intent);
             } else {
@@ -291,7 +296,7 @@ public final class MainActivity extends Activity {
             v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
             activity.hostInput.setText(ip);
             activity.portInput.setText(String.valueOf(port));
-            activity.connectTo(ip, port, activity.profileSwitch.getSelectedIndex() == 1);
+            activity.connectTo(ip, port, activity.profileSwitch.getSelectedIndex());
         }
     }
 
@@ -667,14 +672,17 @@ public final class MainActivity extends Activity {
         rootLayout.addView(profileTitle);
 
         profileSwitch = new SegmentedSwitchView(this);
-        profileSwitch.setLabels("Low latency · 40 ms", "Smooth · 80 ms");
+        profileSwitch.setLabels(new String[]{"Low · 40ms", "Smooth · 80ms", "Safe · 360ms"});
         profileSwitch.applyColors(
                 palette.surface,
                 palette.hairline,
                 palette.elevated,
                 palette.textPrimary,
                 palette.textMuted);
-        profileSwitch.setSelectedIndex(prefs.getBoolean(KEY_SMOOTH, false) ? 1 : 0, false);
+        int savedProfile = prefs.contains(KEY_PROFILE)
+                ? prefs.getInt(KEY_PROFILE, AudioBridgeService.PROFILE_LOW)
+                : (prefs.getBoolean(KEY_SMOOTH, false) ? AudioBridgeService.PROFILE_SMOOTH : AudioBridgeService.PROFILE_LOW);
+        profileSwitch.setSelectedIndex(savedProfile, false);
         profileSwitch.setOnSelectionChangedListener(new ProfileListener(this));
         LinearLayout.LayoutParams swLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(48));
@@ -794,7 +802,7 @@ public final class MainActivity extends Activity {
         return 19850;
     }
 
-    private void connectTo(String host, int port, boolean smooth) {
+    private void connectTo(String host, int port, int profile) {
         String pin = pinInput.getText().toString().trim();
         if (host.isEmpty()) {
             beginTransition();
@@ -813,11 +821,13 @@ public final class MainActivity extends Activity {
             hostSubtitle.setText("Enter 6-digit PIN from laptop");
             return;
         }
+        boolean smooth = (profile == AudioBridgeService.PROFILE_SMOOTH);
         lastHandledError = "";
         prefs.edit()
                 .putString(KEY_HOST, host)
                 .putInt(KEY_PORT, port)
                 .putString(KEY_PIN, pin)
+                .putInt(KEY_PROFILE, profile)
                 .putBoolean(KEY_SMOOTH, smooth)
                 .apply();
 
@@ -826,6 +836,7 @@ public final class MainActivity extends Activity {
         intent.putExtra(AudioBridgeService.EXTRA_HOST, host);
         intent.putExtra(AudioBridgeService.EXTRA_PORT, port);
         intent.putExtra(AudioBridgeService.EXTRA_PIN, pin);
+        intent.putExtra(AudioBridgeService.EXTRA_PROFILE, profile);
         intent.putExtra(AudioBridgeService.EXTRA_SMOOTH, smooth);
         startForegroundService(intent);
         meterView.wake();
@@ -883,8 +894,14 @@ public final class MainActivity extends Activity {
         } else if (resumed) {
             startDiscovery();
         }
-        boolean smoothSelected = st.running ? st.smooth : (profileSwitch.getSelectedIndex() == 1);
-        valBuffer.setText(smoothSelected ? "80–120 ms" : "40 ms");
+        int selectedProfile = st.running ? st.profile : profileSwitch.getSelectedIndex();
+        if (st.running && st.connected && !st.idle) {
+            valBuffer.setText(st.effectiveBufferMs + (st.cushion ? " ms*" : " ms"));
+        } else {
+            valBuffer.setText(selectedProfile == AudioBridgeService.PROFILE_SAFE ? "360 ms"
+                    : selectedProfile == AudioBridgeService.PROFILE_SMOOTH ? "80–120 ms"
+                    : "40 ms");
+        }
 
         if (st.running != lastRunningState) {
             beginTransition();

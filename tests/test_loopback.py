@@ -4,6 +4,7 @@
 import math
 import os
 import select
+import shutil
 import socket
 import stat
 import struct
@@ -378,11 +379,90 @@ def test_wifi_ping_keeps_session_alive() -> None:
                 proc.wait(timeout=3)
 
 
+def test_wifi_beacon_gating() -> None:
+    strace = shutil.which("strace")
+    if not strace:
+        print("test_loopback[beacon]: SKIP (strace not installed)")
+        return
+    port = find_free_udp_port()
+    disc_port = find_free_udp_port()
+    with tempfile.TemporaryDirectory() as tmpdir, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as cli:
+        trace_path = os.path.join(tmpdir, "strace.log")
+        env = dict(os.environ, PA_PIN="")
+        env.pop("PA_SESSION", None)
+        proc = subprocess.Popen(
+            [strace, "-q", "-e", "trace=sendto", "-o", trace_path,
+             SENDER, "-m", "wifi", "-H", "127.0.0.1", "-p", str(port),
+             "-d", str(disc_port), "-q"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+        cli.settimeout(0.5)
+        try:
+            def beacon_count() -> int:
+                try:
+                    with open(trace_path, "r", encoding="utf-8", errors="replace") as tf:
+                        return sum(1 for ln in tf if "PAB2|" in ln)
+                except FileNotFoundError:
+                    return 0
+
+            # 1. Initial beacon while waiting.
+            deadline = time.time() + 2.0
+            while time.time() < deadline and beacon_count() < 1:
+                time.sleep(0.05)
+            initial = beacon_count()
+            assert initial >= 1, f"expected initial PAB2 beacon, got {initial}"
+
+            # 2. Subscribe and verify beacons stay paused past BEACON_INTERVAL (2 s).
+            got_ack = False
+            for _ in range(20):
+                cli.sendto(b"PAB_SUB\n", ("127.0.0.1", port))
+                try:
+                    if cli.recvfrom(128)[0] == b"PAB_ACK\n":
+                        got_ack = True
+                        break
+                except socket.timeout:
+                    time.sleep(0.05)
+            assert got_ack, "beacon test PAB_SUB not acknowledged"
+            time.sleep(0.15)
+            connected_start = beacon_count()
+            for _ in range(6):
+                cli.sendto(b"PAB_PING\n", ("127.0.0.1", port))
+                time.sleep(0.45)
+            connected_end = beacon_count()
+            assert connected_end == connected_start, (
+                f"beacons must stop while connected ({connected_start} -> {connected_end})"
+            )
+
+            # 3. Disconnect and verify beacon resumes promptly.
+            cli.sendto(b"PAB_BYE\n", ("127.0.0.1", port))
+            deadline = time.time() + 1.5
+            while time.time() < deadline and beacon_count() <= connected_end:
+                time.sleep(0.05)
+            after_bye = beacon_count()
+            assert after_bye > connected_end, (
+                f"beacon must resume after PAB_BYE ({connected_end} -> {after_bye})"
+            )
+
+            assert proc.stdin is not None
+            proc.stdin.close()
+            rc = proc.wait(timeout=5)
+            assert rc == 0, f"beacon sender rc={rc}"
+            print(f"test_loopback[beacon]: PASS (wait={initial}, connected=+0, resumed=+{after_bye - connected_end})")
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=3)
+
+
 def main() -> int:
     if not os.path.isfile(SENDER):
         print(f"error: missing {SENDER}; run ./scripts/build.sh first", file=sys.stderr)
         return 1
     test_wifi_session_hooks()
+    test_wifi_beacon_gating()
     test_wifi_ping_keeps_session_alive()
     test_usb_tcp()
     test_wifi_udp_opus_pin_and_dtx()

@@ -3,6 +3,7 @@ package android.media;
 public class AudioTrack {
     public static final int MODE_STREAM = 1;
     public static final int PERFORMANCE_MODE_LOW_LATENCY = 1;
+    public static final int ERROR_DEAD_OBJECT = -6;
 
     public static int getMinBufferSize(int sampleRateInHz, int channelConfig, int audioFormat) {
         throw new UnsupportedOperationException("stub");

@@ -301,6 +301,15 @@ cmd_doctor() {
     printf "  lan   %s (udp %s, discovery %s)\n" "$ip" "$PORT" "$DISCOVERY_PORT"
     printf "  config mode %s\n" "$(stat -c '%a' "$CONFIG_FILE" 2>/dev/null || echo missing)"
     printf "  adb   %s\n" "${dev:-none}"
+    if [[ -n "$dev" ]]; then
+        local wl
+        wl="$(adb -s "$dev" shell dumpsys deviceidle whitelist 2>/dev/null || true)"
+        if grep -q "com.phoneaudio.app" <<< "$wl"; then
+            printf "  %-5s %-10s %s\n" "ok" "battery" "unrestricted (whitelisted)"
+        else
+            printf "  %-5s %-10s %s\n" "warn" "battery" "restricted (set Unrestricted in App Info)"
+        fi
+    fi
     if require_cmd ufw; then
         local ufw_out
         ufw_out="$(ufw status 2>/dev/null || true)"
@@ -357,7 +366,7 @@ render_header() {
     fi
     state_badge="$(session_label)"
     [[ -t 1 ]] && clear || true
-    printf "%sphone-audio-bridge v2.5%s\n" "$C_BOLD" "$C_RST"
+    printf "%sphone-audio-bridge v2.7.0%s\n" "$C_BOLD" "$C_RST"
     printf "%s----------------------------------------------------%s\n" "$C_DIM" "$C_RST"
     printf "  %-12s %s\n" "state" "$state_badge"
     printf "  %-12s %s\n" "endpoint" "$endpoint_txt"

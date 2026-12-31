@@ -18,6 +18,7 @@ import android.media.AudioRouting;
 import android.media.AudioTrack;
 import android.media.MediaCodec;
 import android.media.MediaFormat;
+import android.media.PlaybackParams;
 import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Handler;
@@ -43,7 +44,12 @@ public final class AudioBridgeService extends Service {
     public static final String EXTRA_HOST = "host";
     public static final String EXTRA_PORT = "port";
     public static final String EXTRA_SMOOTH = "smooth";
+    public static final String EXTRA_PROFILE = "profile";
     public static final String EXTRA_PIN = "pin";
+
+    public static final int PROFILE_LOW = 0;
+    public static final int PROFILE_SMOOTH = 1;
+    public static final int PROFILE_SAFE = 2;
 
     private static final String TAG = "PhoneAudioBridge";
     private static final String CHANNEL_ID = "phone_audio_channel";
@@ -61,7 +67,17 @@ public final class AudioBridgeService extends Service {
     private static final int CHANNELS = 2;
     private static final int FRAME_PCM_SAMPLES = SAMPLE_RATE / 50;
     private static final int PCM_BYTES_PER_FRAME = CHANNELS * Short.BYTES;
-    private static final int MAX_TRACK_PACKET_FRAMES = 6;
+    private static final int MAX_TRACK_PACKET_FRAMES = 20;
+    private static final int SMOOTH_MAX_TRACK_FRAMES = 6;
+    private static final int SAFE_TRACK_FRAMES = 4;
+    private static final int LOW_MAX_QUEUE_FRAMES = 12;
+    private static final int CUSHION_QUEUE_TARGET = 14; /* 280 ms queue + 80 ms track = 360 ms */
+    private static final int CUSHION_MAX_FRAMES = 26;   /* 520 ms burst headroom (fits 32-slot ring) */
+    private static final long CUSHION_GAP_TRIGGER_MS = 120L;
+    private static final long CUSHION_STABLE_OFF_MS = 4000L;
+    private static final long CUSHION_STABLE_ON_MS = 1500L;
+    private static final float ELASTIC_DRAIN_SPEED = 1.03f;
+    private static final int FADE_SAMPLES = 384;        /* 8 ms @ 48 kHz stereo */
     private static final int FRAME_PCM_BYTES = FRAME_PCM_SAMPLES * PCM_BYTES_PER_FRAME; /* 20 ms * 48 kHz * 2 ch * 2 B */
     private static final long CONNECT_TIMEOUT_MS = 6000L;
     private static final long AUTO_IDLE_MS = 600L;
@@ -70,7 +86,7 @@ public final class AudioBridgeService extends Service {
     private static final int TIMEOUT_FLUSH_MS = 2;
     private static final int TIMEOUT_IDLE_MS = 250;
     private static final int TIMEOUT_DRAIN_MS = 1;
-    private static final int MAX_BURST_DRAIN = 8;
+    private static final int MAX_BURST_DRAIN = 24;
     private static final long UPLINK_TICKLE_NS = 30_000_000L;
     private static final long HEALTH_LOG_MS = 5000L;
 
@@ -83,6 +99,9 @@ public final class AudioBridgeService extends Service {
         public final String host;
         public final int port;
         public final boolean smooth;
+        public final int profile;
+        public final int effectiveBufferMs;
+        public final boolean cushion;
         public final long rxFrames;
         public final long lostFrames;
         public final long droppedFrames;
@@ -90,15 +109,18 @@ public final class AudioBridgeService extends Service {
         public final String error;
 
         Status(boolean running, boolean connected, boolean idle, boolean muted,
-               String host, int port, boolean smooth, long rxFrames, long lostFrames,
-               long droppedFrames, double kbps, String error) {
+               String host, int port, int profile, int effectiveBufferMs, boolean cushion,
+               long rxFrames, long lostFrames, long droppedFrames, double kbps, String error) {
             this.running = running;
             this.connected = connected;
             this.idle = idle;
             this.muted = muted;
             this.host = host;
             this.port = port;
-            this.smooth = smooth;
+            this.profile = profile;
+            this.smooth = (profile == PROFILE_SMOOTH);
+            this.effectiveBufferMs = effectiveBufferMs;
+            this.cushion = cushion;
             this.rxFrames = rxFrames;
             this.lostFrames = lostFrames;
             this.droppedFrames = droppedFrames;
@@ -107,8 +129,33 @@ public final class AudioBridgeService extends Service {
         }
     }
 
+    private static int clampProfile(int profile) {
+        if (profile == PROFILE_SMOOTH) return PROFILE_SMOOTH;
+        if (profile == PROFILE_SAFE) return PROFILE_SAFE;
+        return PROFILE_LOW;
+    }
+
+    private static int readProfileExtra(Intent intent) {
+        if (intent.hasExtra(EXTRA_PROFILE)) {
+            return clampProfile(intent.getIntExtra(EXTRA_PROFILE, PROFILE_LOW));
+        }
+        return intent.getBooleanExtra(EXTRA_SMOOTH, false) ? PROFILE_SMOOTH : PROFILE_LOW;
+    }
+
+    private static String profileLabel(int profile) {
+        if (profile == PROFILE_SAFE) return "Safe";
+        if (profile == PROFILE_SMOOTH) return "Smooth";
+        return "Low latency";
+    }
+
+    private static int baseBufferMs(int profile) {
+        if (profile == PROFILE_SAFE) return 360;
+        if (profile == PROFILE_SMOOTH) return 80;
+        return 40;
+    }
+
     private static volatile Status sStatus = new Status(
-            false, false, false, false, "", 19850, false, 0, 0, 0, 0.0, "");
+            false, false, false, false, "", 19850, PROFILE_LOW, 40, false, 0, 0, 0, 0.0, "");
     private static final class Meters {
         volatile float left;
         volatile float right;
@@ -181,8 +228,8 @@ public final class AudioBridgeService extends Service {
                     meters.right = 0f;
                     Status prev = sStatus;
                     sStatus = new Status(prev.running, prev.connected, prev.idle, true,
-                            prev.host, prev.port, prev.smooth, prev.rxFrames, prev.lostFrames,
-                            prev.droppedFrames, prev.kbps, prev.error);
+                            prev.host, prev.port, prev.profile, prev.effectiveBufferMs, prev.cushion,
+                            prev.rxFrames, prev.lostFrames, prev.droppedFrames, prev.kbps, prev.error);
                     service.updateNotification("Muted (headset unplugged)");
                 }
             }
@@ -216,7 +263,9 @@ public final class AudioBridgeService extends Service {
             }
             active.startId = startId;
             if (ACTION_PROFILE.equals(intent.getAction())) {
-                active.smooth = intent.getBooleanExtra(EXTRA_SMOOTH, false);
+                int nextProfile = readProfileExtra(intent);
+                active.profile = nextProfile;
+                active.smooth = (nextProfile == PROFILE_SMOOTH);
                 return START_NOT_STICKY;
             }
             boolean muted = !active.muted;
@@ -227,12 +276,12 @@ public final class AudioBridgeService extends Service {
             }
             Status prev = sStatus;
             sStatus = new Status(prev.running, prev.connected, prev.idle, muted,
-                    prev.host, prev.port, prev.smooth, prev.rxFrames, prev.lostFrames,
-                    prev.droppedFrames, prev.kbps, prev.error);
+                    prev.host, prev.port, prev.profile, prev.effectiveBufferMs, prev.cushion,
+                    prev.rxFrames, prev.lostFrames, prev.droppedFrames, prev.kbps, prev.error);
             if (prev.running) {
                 String label = muted ? ("Muted · " + prev.host)
                         : prev.idle ? "Idle · silence"
-                        : prev.connected ? ("Streaming · " + prev.host + (prev.smooth ? " (Smooth)" : " (Low latency)"))
+                        : prev.connected ? ("Streaming · " + prev.host + " (" + profileLabel(prev.profile) + ")")
                         : ("Waiting for " + prev.host);
                 updateNotification(label);
             }
@@ -242,7 +291,7 @@ public final class AudioBridgeService extends Service {
         if (ACTION_START.equals(intent.getAction())) {
             String host = intent.getStringExtra(EXTRA_HOST);
             int port = intent.getIntExtra(EXTRA_PORT, 19850);
-            boolean smooth = intent.getBooleanExtra(EXTRA_SMOOTH, false);
+            int profile = readProfileExtra(intent);
             String pin = intent.getStringExtra(EXTRA_PIN);
             if (pin == null) {
                 pin = "";
@@ -250,7 +299,8 @@ public final class AudioBridgeService extends Service {
                 pin = pin.trim();
             }
             if (host == null || host.trim().isEmpty()) {
-                sStatus = new Status(false, false, false, false, "", port, smooth, 0, 0, 0, 0.0, "Host IP empty");
+                sStatus = new Status(false, false, false, false, "", port, profile,
+                        baseBufferMs(profile), false, 0, 0, 0, 0.0, "Host IP empty");
                 stopSelf(startId);
                 return START_NOT_STICKY;
             }
@@ -266,12 +316,13 @@ public final class AudioBridgeService extends Service {
                 startForeground(NOTIF_ID, notif);
             }
 
-            active = new Playback(this, host, port, smooth, pin, startId);
+            active = new Playback(this, host, port, profile, pin, startId);
             meters = active.meters;
             acquireLocks();
             registerNoisyReceiver();
             registerScreenReceiver();
-            sStatus = new Status(true, false, false, false, host, port, smooth, 0, 0, 0, 0.0, "");
+            sStatus = new Status(true, false, false, false, host, port, profile,
+                    baseBufferMs(profile), false, 0, 0, 0, 0.0, "");
             new Thread(active, "AudioBridgeWorker").start();
         }
         return START_NOT_STICKY;
@@ -437,8 +488,28 @@ public final class AudioBridgeService extends Service {
         unregisterNoisyReceiver();
         releaseLocks();
         Status prev = sStatus;
-        sStatus = new Status(false, false, false, false, prev.host, prev.port, prev.smooth,
-                prev.rxFrames, prev.lostFrames, prev.droppedFrames, 0.0, prev.error);
+        sStatus = new Status(false, false, false, false, prev.host, prev.port, prev.profile,
+                baseBufferMs(prev.profile), false, prev.rxFrames, prev.lostFrames, prev.droppedFrames, 0.0, prev.error);
+    }
+
+    private static void applyFade(byte[] pcm, int offset, int length, boolean fadeIn) {
+        int frames = length / PCM_BYTES_PER_FRAME;
+        int n = Math.min(FADE_SAMPLES, frames);
+        if (n <= 0) {
+            return;
+        }
+        for (int i = 0; i < n; i++) {
+            int pos = offset + (fadeIn ? (i * PCM_BYTES_PER_FRAME) : ((frames - 1 - i) * PCM_BYTES_PER_FRAME));
+            float gain = (float) i / (float) n;
+            short l = (short) ((pcm[pos] & 0xFF) | ((pcm[pos + 1] & 0xFF) << 8));
+            short r = (short) ((pcm[pos + 2] & 0xFF) | ((pcm[pos + 3] & 0xFF) << 8));
+            int sl = Math.round(l * gain);
+            int sr = Math.round(r * gain);
+            pcm[pos] = (byte) (sl & 0xFF);
+            pcm[pos + 1] = (byte) ((sl >> 8) & 0xFF);
+            pcm[pos + 2] = (byte) (sr & 0xFF);
+            pcm[pos + 3] = (byte) ((sr >> 8) & 0xFF);
+        }
     }
 
     private static float rmsToNormalized(double sumSq, int frames) {
@@ -547,10 +618,12 @@ public final class AudioBridgeService extends Service {
     private static final class Playback extends SessionWorker {
         final AudioBridgeService service;
         final Meters meters = new Meters();
+        volatile int profile;
         volatile boolean muted;
         int startId;
         MediaCodec codec;
         AudioTrack track;
+        float currentSpeed = 1.0f;
         long rxFrames;
         long lostFrames;
         long droppedFrames;
@@ -601,10 +674,33 @@ public final class AudioBridgeService extends Service {
             }
         }
 
-        Playback(AudioBridgeService service, String host, int port, boolean smooth, String pin, int startId) {
-            super(host, port, smooth, pin);
+        Playback(AudioBridgeService service, String host, int port, int profile, String pin, int startId) {
+            super(host, port, profile == PROFILE_SMOOTH, pin);
             this.service = service;
+            this.profile = profile;
             this.startId = startId;
+        }
+
+        private boolean setTrackSpeed(AudioTrack target, float speed) {
+            if (target == null) {
+                return false;
+            }
+            if (Math.abs(currentSpeed - speed) < 0.001f) {
+                return true;
+            }
+            try {
+                PlaybackParams params = new PlaybackParams();
+                params.setSpeed(speed);
+                params.setPitch(1.0f);
+                target.setPlaybackParams(params);
+                currentSpeed = speed;
+                return true;
+            } catch (RuntimeException error) {
+                currentSpeed = 1.0f;
+                Log.w(TAG, "PlaybackParams speed=" + speed + " unsupported: "
+                        + error.getClass().getSimpleName());
+                return false;
+            }
         }
 
         private static final class SetWifiLock implements Runnable {
@@ -637,7 +733,7 @@ public final class AudioBridgeService extends Service {
 
             @Override public void run() {
                 AudioBridgeService service = session.service;
-                if (service.active != session || snapshot.muted != session.muted || snapshot.smooth != session.smooth) return;
+                if (service.active != session || snapshot.muted != session.muted || snapshot.profile != session.profile) return;
                 sStatus = snapshot;
                 service.updateNotification(label);
             }
@@ -656,7 +752,8 @@ public final class AudioBridgeService extends Service {
                 AudioBridgeService service = session.service;
                 if (service.active != session) return;
                 service.stopBridge(Stop.FAILURE);
-                sStatus = new Status(false, false, false, false, session.host, session.port, session.smooth,
+                sStatus = new Status(false, false, false, false, session.host, session.port, session.profile,
+                        baseBufferMs(session.profile), false,
                         session.rxFrames, session.lostFrames, session.droppedFrames, 0.0, error);
                 service.stopForeground(STOP_FOREGROUND_REMOVE);
                 service.stopSelf(session.startId);
@@ -687,14 +784,23 @@ public final class AudioBridgeService extends Service {
             IdleRecovery recovery = new IdleRecovery();
 
             codec = createOpusDecoder();
-            // Reserve room for Smooth to grow after underruns. Apply the profile's
-            // effective limit separately and respect the device minimum.
+            // Reserve room for Smooth and Safe/cushion growth. Apply the active
+            // profile's effective limit separately and respect the device minimum.
             int trackMinBytes = minimumTrackBytes();
             track = createAudioTrack(trackMinBytes);
+            currentSpeed = 1.0f;
             attachRouteListener(track);
             int bufferFrames = -1;
-            boolean previousProfile = smooth;
+            int previousProfile = profile;
             int extraFrames = 0;
+            boolean prevScreenInteractive = service.screenInteractive;
+            boolean cushionActive = false;
+            boolean elasticDraining = false;
+            boolean drainViaSpeed = false;
+            long drainCheckMs = 0L;
+            int drainCheckDepth = 0;
+            boolean needFadeIn = true;
+            long stableSinceMs = connectStartMs;
             int lastUnderruns = track.getUnderrunCount();
             long lastBufferChangeMs = connectStartMs;
             long lastUnderrunMs = connectStartMs;
@@ -717,16 +823,69 @@ public final class AudioBridgeService extends Service {
             boolean codecHasInput = false;
 
             while (running()) {
-                boolean smoothProfile = smooth;
-                if (previousProfile != smoothProfile) extraFrames = 0;
-                previousProfile = smoothProfile;
-                int targetFrames = smoothProfile ? 4 + extraFrames : 2;
-                int maxFrames = targetFrames + 3;
-                if (targetFrames != bufferFrames) {
+                int activeProfile = profile;
+                boolean screenOn = service.screenInteractive;
+                if (previousProfile != activeProfile) {
+                    if (previousProfile == PROFILE_SAFE && activeProfile != PROFILE_SAFE && jitter.size() > (activeProfile == PROFILE_SMOOTH ? 4 : 2)) {
+                        cushionActive = true;
+                        elasticDraining = false;
+                        stableSinceMs = SystemClock.elapsedRealtime();
+                    } else if (activeProfile == PROFILE_SAFE) {
+                        cushionActive = false;
+                        elasticDraining = false;
+                        setTrackSpeed(track, 1.0f);
+                    }
+                    extraFrames = 0;
+                    previousProfile = activeProfile;
+                }
+                if (prevScreenInteractive != screenOn) {
+                    prevScreenInteractive = screenOn;
+                    Log.i(TAG, "Screen state changed: screenOn=" + screenOn
+                            + ", profile=" + profileLabel(activeProfile)
+                            + ", idle=" + idle);
+                    if (!screenOn && connected && !idle && !muted && activeProfile != PROFILE_SAFE) {
+                        long transMs = SystemClock.elapsedRealtime();
+                        if (!cushionActive) {
+                            cushionActive = true;
+                            elasticDraining = false;
+                            stableSinceMs = transMs;
+                            primed = false;
+                            needFadeIn = true;
+                            if (pcmOffset < pcmLength) {
+                                applyFade(pcmBuf, pcmOffset, pcmLength - pcmOffset, false);
+                                track.write(pcmBuf, pcmOffset, pcmLength - pcmOffset,
+                                        AudioTrack.WRITE_NON_BLOCKING);
+                                pcmOffset = pcmLength;
+                            }
+                            if (!paused) {
+                                track.pause();
+                                track.flush();
+                                paused = true;
+                            }
+                            Log.i(TAG, "Activated screen-off cushion (360 ms target)");
+                        } else {
+                            stableSinceMs = transMs;
+                            if (elasticDraining) {
+                                setTrackSpeed(track, 1.0f);
+                                elasticDraining = false;
+                            }
+                        }
+                    } else if (screenOn && cushionActive) {
+                        stableSinceMs = SystemClock.elapsedRealtime();
+                    }
+                }
+                boolean smoothProfile = (activeProfile == PROFILE_SMOOTH);
+                boolean safeProfile = (activeProfile == PROFILE_SAFE);
+                boolean useCushion = safeProfile || cushionActive;
+                int baseQueueTarget = smoothProfile ? (4 + extraFrames) : 2;
+                int targetFrames = useCushion ? CUSHION_QUEUE_TARGET : baseQueueTarget;
+                int trackTargetFrames = useCushion ? SAFE_TRACK_FRAMES : baseQueueTarget;
+                int maxFrames = useCushion ? CUSHION_MAX_FRAMES : (smoothProfile ? CUSHION_MAX_FRAMES : LOW_MAX_QUEUE_FRAMES);
+                if (trackTargetFrames != bufferFrames) {
                     int minFrames = (trackMinBytes + PCM_BYTES_PER_FRAME - 1) / PCM_BYTES_PER_FRAME;
-                    int configuredFrames = Math.max(minFrames, targetFrames * FRAME_PCM_SAMPLES);
+                    int configuredFrames = Math.max(minFrames, trackTargetFrames * FRAME_PCM_SAMPLES);
                     track.setBufferSizeInFrames(configuredFrames);
-                    bufferFrames = targetFrames;
+                    bufferFrames = trackTargetFrames;
                 }
                 /* Adaptive timeout: 250 ms idle, 2 ms PCM flush, 10 ms active, 1 ms drain. */
                 int firstWaitMs = (connected && idle) ? TIMEOUT_IDLE_MS
@@ -749,6 +908,7 @@ public final class AudioBridgeService extends Service {
                     int version = rxBuf[2] & 0xFF;
                     int flags = rxBuf[3] & 0xFF;
                     long seq = readU32Le(rxBuf, 4);
+                    long senderTsUs = readU32Le(rxBuf, 8);
                     int payloadLen = readU16Le(rxBuf, 12);
 
                     boolean audio = flags == FLAG_OPUS && payloadLen > 0
@@ -776,6 +936,10 @@ public final class AudioBridgeService extends Service {
                             idleSinceMs = lastRxMs;
                         }
                         primed = false;
+                        needFadeIn = true;
+                        cushionActive = false;
+                        elasticDraining = false;
+                        setTrackSpeed(track, 1.0f);
                         meters.left = 0f;
                         meters.right = 0f;
                         jitter.startAfterControl(seq);
@@ -794,11 +958,13 @@ public final class AudioBridgeService extends Service {
                     } else if ((flags & FLAG_KEEPALIVE) != 0) {
                         if (idle) jitter.startAfterControl(seq);
                     } else {
-                        if (!jitter.offerCopy(seq, rxBuf, HEADER_BYTES, payloadLen, maxFrames)) continue;
+                        if (!jitter.offerCopy(seq, senderTsUs, packetArrivalMs,
+                                rxBuf, HEADER_BYTES, payloadLen, maxFrames)) continue;
                         rxFrames++;
                         if (idle) {
                             idle = false;
                             idleSinceMs = 0;
+                            needFadeIn = true;
                             if (wifiReleased) {
                                 service.main.post(new SetWifiLock(this, true));
                                 wifiReleased = false;
@@ -808,6 +974,21 @@ public final class AudioBridgeService extends Service {
                             long gap = lastRxMs - lastAudioRxMs;
                             if (gap > maxAudioGapMs) maxAudioGapMs = gap;
                             if (gap > healthMaxGapMs) healthMaxGapMs = gap;
+                            if (gap >= 60L) {
+                                stableSinceMs = lastRxMs;
+                                if (elasticDraining) {
+                                    setTrackSpeed(track, 1.0f);
+                                    elasticDraining = false;
+                                }
+                            }
+                            if (!safeProfile && gap >= CUSHION_GAP_TRIGGER_MS && !muted) {
+                                if (!cushionActive) {
+                                    cushionActive = true;
+                                    elasticDraining = false;
+                                    stableSinceMs = lastRxMs;
+                                    Log.i(TAG, "Activated cushion after " + gap + " ms arrival gap");
+                                }
+                            }
                         }
                         lastAudioRxMs = lastRxMs;
                     }
@@ -821,6 +1002,9 @@ public final class AudioBridgeService extends Service {
                     pcmOffset = 0;
                     pcmLength = 0;
                     primed = false;
+                    needFadeIn = true;
+                    elasticDraining = false;
+                    setTrackSpeed(track, 1.0f);
                     extraFrames = 0;
                     if (codecHasInput) {
                         codec.flush();
@@ -874,6 +1058,10 @@ public final class AudioBridgeService extends Service {
                     idle = true;
                     idleSinceMs = nowMs;
                     primed = false;
+                    needFadeIn = true;
+                    cushionActive = false;
+                    elasticDraining = false;
+                    setTrackSpeed(track, 1.0f);
                     meters.left = 0f;
                     meters.right = 0f;
                     jitter.clear();
@@ -909,12 +1097,64 @@ public final class AudioBridgeService extends Service {
 
                 if (!primed && jitter.size() >= targetFrames) {
                     primed = true;
+                    needFadeIn = true;
                 }
 
+                if (!safeProfile && cushionActive && primed && !idle && !muted && !paused) {
+                    long requiredStableMs = screenOn ? CUSHION_STABLE_ON_MS : CUSHION_STABLE_OFF_MS;
+                    if (!elasticDraining && nowMs - stableSinceMs >= requiredStableMs) {
+                        if (jitter.size() > baseQueueTarget) {
+                            elasticDraining = true;
+                            drainViaSpeed = setTrackSpeed(track, ELASTIC_DRAIN_SPEED);
+                            drainCheckMs = nowMs;
+                            drainCheckDepth = jitter.size();
+                            Log.i(TAG, "Draining screen-off cushion (viaSpeed=" + drainViaSpeed
+                                    + ", depth=" + drainCheckDepth + ")");
+                        } else {
+                            cushionActive = false;
+                        }
+                    }
+                    if (elasticDraining && jitter.size() <= baseQueueTarget) {
+                        setTrackSpeed(track, 1.0f);
+                        elasticDraining = false;
+                        drainViaSpeed = false;
+                        cushionActive = false;
+                        Log.i(TAG, "Screen-off cushion drained to steady-state ("
+                                + profileLabel(activeProfile) + ")");
+                    } else if (elasticDraining && (!drainViaSpeed
+                            || (nowMs - drainCheckMs >= 3000L && jitter.size() >= drainCheckDepth))) {
+                        /* HAL rejected or ignored PlaybackParams; re-anchor cleanly once. */
+                        setTrackSpeed(track, 1.0f);
+                        if (pcmOffset < pcmLength) {
+                            applyFade(pcmBuf, pcmOffset, pcmLength - pcmOffset, false);
+                            track.write(pcmBuf, pcmOffset, pcmLength - pcmOffset,
+                                    AudioTrack.WRITE_NON_BLOCKING);
+                            pcmOffset = pcmLength;
+                        }
+                        int skipped = 0;
+                        while (jitter.size() > baseQueueTarget) {
+                            if (jitter.pollInto(nowMs, 0, opusScratch) < 0) break;
+                            skipped++;
+                        }
+                        if (codecHasInput) {
+                            codec.flush();
+                            codecInput = -1;
+                            codecHasInput = false;
+                        }
+                        needFadeIn = true;
+                        elasticDraining = false;
+                        drainViaSpeed = false;
+                        cushionActive = false;
+                        Log.i(TAG, "Re-anchored cushion to steady-state (skipped=" + skipped
+                                + ", depth=" + jitter.size() + ", profile=" + profileLabel(activeProfile) + ")");
+                    }
+                }
+
+                int reorderWaitMs = (smoothProfile || useCushion) ? 20 : 0;
                 while (primed && jitter.size() > 0 && pcmOffset == pcmLength) {
                     if (codecInput < 0) codecInput = codec.dequeueInputBuffer(0);
                     if (codecInput < 0) break;
-                    int opusLen = jitter.pollInto(nowMs, smoothProfile ? 20 : 0, opusScratch);
+                    int opusLen = jitter.pollInto(nowMs, reorderWaitMs, opusScratch);
                     if (opusLen < 0) break;
                     ByteBuffer inBuf = codec.getInputBuffer(codecInput);
                     if (inBuf != null) {
@@ -931,8 +1171,14 @@ public final class AudioBridgeService extends Service {
                 if (wantMute != localMuted) {
                     localMuted = wantMute;
                     if (localMuted) {
+                        if (pcmOffset < pcmLength) {
+                            applyFade(pcmBuf, pcmOffset, pcmLength - pcmOffset, false);
+                            track.write(pcmBuf, pcmOffset, pcmLength - pcmOffset,
+                                    AudioTrack.WRITE_NON_BLOCKING);
+                        }
                         pcmLength = 0;
                         pcmOffset = 0;
+                        needFadeIn = true;
                         meters.left = 0f;
                         meters.right = 0f;
                         if (!paused) {
@@ -949,6 +1195,7 @@ public final class AudioBridgeService extends Service {
                         if (paused) {
                             track.play();
                             paused = false;
+                            needFadeIn = true;
                         }
                         int wrote = track.write(pcmBuf, pcmOffset, pcmLength - pcmOffset,
                                 AudioTrack.WRITE_NON_BLOCKING);
@@ -957,10 +1204,13 @@ public final class AudioBridgeService extends Service {
                             track.release();
                             track = null;
                             track = createAudioTrack(trackMinBytes);
+                            currentSpeed = 1.0f;
+                            elasticDraining = false;
                             attachRouteListener(track);
                             bufferFrames = -1;
                             lastUnderruns = track.getUnderrunCount();
                             paused = true;
+                            needFadeIn = true;
                             pcmOffset = pcmLength;
                             Log.i(TAG, "Recreated audio output after route change");
                             break;
@@ -978,6 +1228,10 @@ public final class AudioBridgeService extends Service {
                             if (pcmBuf.length < info.size) pcmBuf = new byte[info.size];
                             outBuf.position(info.offset);
                             outBuf.get(pcmBuf, 0, info.size);
+                            if (needFadeIn) {
+                                applyFade(pcmBuf, 0, info.size, true);
+                                needFadeIn = false;
+                            }
                             if (sMetersActive) {
                                 updateMeters(meters, pcmBuf, info.size, false);
                             }
@@ -1001,21 +1255,32 @@ public final class AudioBridgeService extends Service {
                     lastUnderruns = underruns;
                     if (!paused && underrunDelta > 0) {
                         lastUnderrunMs = nowMs;
+                        stableSinceMs = nowMs;
+                        needFadeIn = true;
                         healthUnderruns += underrunDelta;
+                        if (elasticDraining) {
+                            setTrackSpeed(track, 1.0f);
+                            elasticDraining = false;
+                        }
                         Log.d(TAG, "Playback underruns=" + underrunDelta
                                 + ", largest arrival gap=" + maxAudioGapMs + " ms"
                                 + ", buffer=" + track.getBufferSizeInFrames() + " frames"
+                                + ", depth=" + jitter.size()
+                                + ", cushion=" + cushionActive
+                                + ", drain=" + elasticDraining
                                 + ", late/lost=" + jitter.lost
                                 + ", queue drops=" + jitter.dropped
                                 + ", screenOn=" + service.screenInteractive
                                 + ", route=" + routeName(routedDeviceType)
                                 + ", pings=" + pingsWindow);
-                        if (smoothProfile && extraFrames < MAX_TRACK_PACKET_FRAMES - 4
+                        if (smoothProfile && !cushionActive
+                                && extraFrames < SMOOTH_MAX_TRACK_FRAMES - 4
                                 && nowMs - lastBufferChangeMs >= 5000L) {
                             extraFrames++;
                             lastBufferChangeMs = nowMs;
                         }
-                    } else if (!paused && extraFrames > 0 && nowMs - lastUnderrunMs >= 60000L
+                    } else if (!paused && !cushionActive && extraFrames > 0
+                            && nowMs - lastUnderrunMs >= 60000L
                             && nowMs - lastBufferChangeMs >= 60000L) {
                         extraFrames--;
                         lastBufferChangeMs = nowMs;
@@ -1025,10 +1290,15 @@ public final class AudioBridgeService extends Service {
                     if (nowMs - lastHealthMs >= HEALTH_LOG_MS) {
                         if (connected && !idle && !paused) {
                             Log.d(TAG, "Stream health screenOn=" + service.screenInteractive
+                                    + ", profile=" + profileLabel(activeProfile)
                                     + ", route=" + routeName(routedDeviceType)
                                     + ", maxGap=" + healthMaxGapMs + " ms"
+                                    + ", jitterMs=" + jitter.lastJitterMs()
                                     + ", underruns=" + healthUnderruns
                                     + ", buffer=" + track.getBufferSizeInFrames() + " frames"
+                                    + ", depth=" + jitter.size()
+                                    + ", cushion=" + cushionActive
+                                    + ", drain=" + elasticDraining
                                     + ", late/lost=" + jitter.lost
                                     + ", drops=" + jitter.dropped
                                     + ", pings=" + healthPings);
@@ -1041,16 +1311,18 @@ public final class AudioBridgeService extends Service {
                     lostFrames = jitter.lost;
                     droppedFrames = jitter.dropped;
 
+                    int effectiveBufferMs = useCushion ? 360 : (smoothProfile ? (4 + extraFrames) * 20 : 40);
                     boolean recovering = recovery.isRecovering();
                     Status snapshot = new Status(true, connected && !recovering, idle, localMuted,
-                            host, port, smoothProfile, rxFrames, lostFrames, droppedFrames, kbps,
+                            host, port, activeProfile, effectiveBufferMs, cushionActive,
+                            rxFrames, lostFrames, droppedFrames, kbps,
                             recovering ? "Reconnecting" : "");
 
                     String stateLabel = recovering ? "Reconnecting"
                             : !connected ? ("Waiting for " + host)
                             : localMuted ? ("Muted · " + host)
                             : idle ? "Idle · silence"
-                            : ("Streaming · " + host + (smooth ? " (Smooth)" : " (Low latency)"));
+                            : ("Streaming · " + host + " (" + profileLabel(activeProfile) + ")");
                     service.main.post(new Publish(this, snapshot, stateLabel));
                 }
             }

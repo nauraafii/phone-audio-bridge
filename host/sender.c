@@ -246,9 +246,10 @@ static int bind_udp_socket(const char *host, uint16_t port) {
         close(fd);
         return -1;
     }
-    /* DSCP EF (0xB8) marks UDP audio packets for WMM Voice/Video priority on Wi-Fi routers. */
-    int tos = 0xB8;
-    (void)setsockopt(fd, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
+    /* Keep default Best-Effort (AC_BE, TOS=0x00) on downlink UDP.
+       WMM AC_VO (0xB8) offers no protection against client screen-off DTIM
+       blackouts and can hit smaller AP voice queues; default AC_BE lets APs
+       buffer bursts for the receiver's jitter buffer. */
     return fd;
 }
 
@@ -636,7 +637,11 @@ static int run_wifi_mode(const char *bind_host, uint16_t port, uint16_t discover
 
         uint64_t now_us = monotonic_us();
         if (pfds[1].revents & POLLIN) {
+            int had_client = client.has_client;
             drain_control(udp_fd, &client, pin, &hook, is_idle, &seq, start_us, quiet);
+            if (had_client && !client.has_client) {
+                last_beacon_us = 0; /* resume discovery immediately after PAB_BYE */
+            }
             now_us = monotonic_us();
         }
 
@@ -646,10 +651,11 @@ static int run_wifi_mode(const char *bind_host, uint16_t port, uint16_t discover
                 fprintf(stderr, "sender[wifi]: client %s timed out\n", client.client_ip);
             }
             client.has_client = 0;
+            last_beacon_us = 0; /* resume discovery immediately */
             fire_event(&hook, "disconnect");
         }
 
-        if (discovery_port > 0 && (now_us - last_beacon_us) >= BEACON_INTERVAL_US) {
+        if (discovery_port > 0 && !client.has_client && (now_us - last_beacon_us) >= BEACON_INTERVAL_US) {
             send_beacon(beacon_fd, discovery_port, port, hostname);
             last_beacon_us = now_us;
         }

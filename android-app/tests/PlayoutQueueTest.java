@@ -70,6 +70,45 @@ public final class PlayoutQueueTest {
                 assert len == 16 + i && dst[0] == (byte) (round * 10 + i);
             }
         }
+        // Large 26-frame post-blackout burst must fit with zero drops inside the 32-slot ring.
+        queue.clear();
+        long dropsBefore = queue.dropped;
+        for (int i = 0; i < 26; i++) {
+            byte[] src = new byte[48];
+            src[0] = (byte) i;
+            assert queue.offerCopy(1000 + i, i * 20_000L, 1000L + (i == 15 ? 250L : i * 20L),
+                    src, 0, src.length, 26);
+        }
+        assert queue.size() == 26 && queue.dropped == dropsBefore;
+        for (int i = 0; i < 26; i++) {
+            int len = queue.pollInto(2000L, 20, dst);
+            assert len == 48 && dst[0] == (byte) i;
+        }
+        assert queue.size() == 0;
+        // Transit jitter & slow clock-drift tracking across 32-bit sender timestamp wraparound.
+        queue.clear();
+        long baseTs = 0xFFFF_0000L;
+        assert queue.offerCopy(2000, baseTs, 5000L, frame, 0, 24, 16);
+        assert queue.lastJitterMs() == 0L;
+        assert queue.offerCopy(2001, (baseTs + 20_000L) & 0xFFFF_FFFFL, 5020L, frame, 0, 24, 16);
+        assert queue.lastJitterMs() == 0L;
+        assert queue.offerCopy(2002, (baseTs + 40_000L) & 0xFFFF_FFFFL, 5140L, frame, 0, 24, 16);
+        assert queue.lastJitterMs() >= 90L : "Expected jitter spike >=90 ms, got " + queue.lastJitterMs();
+        // 5000-frame soak across ring wraparound and sequence jumps.
+        queue.clear();
+        for (int i = 0; i < 5000; i++) {
+            byte[] src = new byte[32];
+            src[0] = (byte) (i & 0xFF);
+            assert queue.offerCopy(3000 + i, i * 20_000L, i * 20L, src, 0, src.length, 26);
+            int len = queue.pollInto(i * 20L, 20, dst);
+            assert len == 32 && dst[0] == (byte) (i & 0xFF);
+        }
+        // Huge sequence jump (>CAPACITY) must evict stale slots cleanly without corrupting state.
+        queue.clear();
+        assert queue.offerCopy(10, 0L, 0L, frame, 0, 16, 26);
+        assert queue.offerCopy(100, 0L, 0L, frame, 0, 20, 26);
+        assert queue.size() == 1;
+        assert queue.pollInto(100L, 20, dst) == 20;
         System.out.println("PlayoutQueueTest passed");
     }
 }
