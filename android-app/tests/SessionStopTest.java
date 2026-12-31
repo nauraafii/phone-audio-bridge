@@ -17,11 +17,17 @@ public final class SessionStopTest {
         final CountDownLatch ack = new CountDownLatch(1);
         final Thread thread = new Thread(this);
         final int wait;
+        final boolean probeOnFirstAck;
         String result;
 
         Client(DatagramSocket host, int wait) {
+            this(host, wait, false);
+        }
+
+        Client(DatagramSocket host, int wait, boolean probeOnFirstAck) {
             super("127.0.0.1", host.getLocalPort(), false, "");
             this.wait = wait;
+            this.probeOnFirstAck = probeOnFirstAck;
             thread.setDaemon(true);
             thread.start();
         }
@@ -29,7 +35,10 @@ public final class SessionStopTest {
         @Override void stream() throws IOException {
             DatagramPacket packet = new DatagramPacket(new byte[64], 64);
             while (running()) {
-                if (receive(packet, wait) && connected) ack.countDown();
+                if (receive(packet, wait) && connected && ack.getCount() > 0) {
+                    if (probeOnFirstAck) probeHost();
+                    ack.countDown();
+                }
             }
         }
 
@@ -118,8 +127,11 @@ public final class SessionStopTest {
             Client denied = new Client(host, 10);
             respond(host, "PAB_DENY\n");
             denied.checkExit("Invalid PIN");
-            Client ended = new Client(host, 10);
-            respond(host, "PAB_HOST_BYE\n");
+            Client ended = new Client(host, 250, true);
+            SocketAddress peer = respond(host, "PAB_ACK\n");
+            // The second SUB must arrive within the socket timeout, which is
+            // shorter than the regular 2 s renewal. It uses the same socket.
+            assert peer.equals(respond(host, "PAB_HOST_BYE\n"));
             ended.checkExit("Host disconnected");
             host.setSoTimeout(100);
             try {

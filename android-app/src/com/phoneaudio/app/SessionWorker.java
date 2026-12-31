@@ -49,6 +49,7 @@ abstract class SessionWorker implements Runnable {
     private volatile Thread worker;
     private long lastSubNs;
     private boolean subscribed;
+    private boolean probeRequested;
     private int timeout;
 
     SessionWorker(String host, int port, boolean smooth, String pin) {
@@ -83,11 +84,16 @@ abstract class SessionWorker implements Runnable {
         }
     }
 
+    final void probeHost() {
+        probeRequested = true;
+    }
+
     /** Returns false on timeout or terminal control. The socket filters the peer. */
     final boolean receive(DatagramPacket packet, int waitMs) throws IOException {
         long now = System.nanoTime();
-        if (!subscribed || now - lastSubNs >= 2_000_000_000L) {
+        if (probeRequested || !subscribed || now - lastSubNs >= 2_000_000_000L) {
             socket.send(new DatagramPacket(subscribe, subscribe.length));
+            probeRequested = false;
             lastSubNs = now;
             subscribed = true;
         }

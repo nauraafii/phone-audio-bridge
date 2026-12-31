@@ -24,6 +24,7 @@ import android.os.Looper;
 import com.phoneaudio.app.SessionWorker.Stop;
 import android.os.PowerManager;
 import android.os.SystemClock;
+import android.util.Log;
 
 import java.io.IOException;
 import java.net.DatagramPacket;
@@ -43,6 +44,7 @@ public final class AudioBridgeService extends Service {
     public static final String EXTRA_SMOOTH = "smooth";
     public static final String EXTRA_PIN = "pin";
 
+    private static final String TAG = "PhoneAudioBridge";
     private static final String CHANNEL_ID = "phone_audio_channel";
     private static final int NOTIF_ID = 1001;
 
@@ -58,7 +60,6 @@ public final class AudioBridgeService extends Service {
     private static final int CHANNELS = 2;
     private static final int FRAME_PCM_BYTES = 3840; /* 20 ms * 48 kHz * 2 ch * 2 B */
     private static final long CONNECT_TIMEOUT_MS = 6000L;
-    private static final long CONN_TIMEOUT_MS = 5000L;
     private static final long AUTO_IDLE_MS = 600L;
     private static final long WIFI_LOCK_RELEASE_MS = 10000L;
     private static final int TIMEOUT_ACTIVE_MS = 10;
@@ -547,6 +548,8 @@ public final class AudioBridgeService extends Service {
             boolean primed = false;
             double kbps = 0.0;
             boolean wifiReleased = false;
+            boolean keepWifiLockForSession = false;
+            IdleRecovery recovery = new IdleRecovery();
 
             codec = createOpusDecoder();
             // Reserve both profiles so switching never tears down the UDP subscription.
@@ -568,7 +571,7 @@ public final class AudioBridgeService extends Service {
                     track.setBufferSizeInFrames(targetFrames * SAMPLE_RATE / 50);
                     bufferFrames = targetFrames;
                 }
-                /* Adaptive timeout: 250 ms while idle (25x fewer CPU wakeups), 10 ms active, 1 ms drain. */
+                /* Adaptive timeout: 250 ms idle, 10 ms active, 1 ms drain. */
                 int firstWaitMs = (connected && idle) ? TIMEOUT_IDLE_MS : TIMEOUT_ACTIVE_MS;
                 for (int b = 0; b < MAX_BURST_DRAIN && running(); b++) {
                     int wantTimeout = (b == 0) ? firstWaitMs : TIMEOUT_DRAIN_MS;
@@ -576,6 +579,7 @@ public final class AudioBridgeService extends Service {
                     int len = pkt.getLength();
                     if (len == 8 && rxBuf[0] == 'P' && connected) {
                         lastRxMs = SystemClock.elapsedRealtime();
+                        recovery.received();
                         continue;
                     }
                     if (len < HEADER_BYTES) {
@@ -595,6 +599,7 @@ public final class AudioBridgeService extends Service {
 
                     connected = true;
                     lastRxMs = SystemClock.elapsedRealtime();
+                    recovery.received();
                     bytesWindow += len;
 
                     if (expectedSeq >= 0) {
@@ -620,7 +625,9 @@ public final class AudioBridgeService extends Service {
                         expectedSeq = (seq + 1L) & 0xFFFFFFFFL;
                     }
 
-                    if ((flags & FLAG_SILENCE_START) != 0) {
+                    boolean idleKeepalive = (flags & FLAG_KEEPALIVE) != 0 && !idle
+                            && (lastAudioRxMs == 0 || lastRxMs - lastAudioRxMs >= AUTO_IDLE_MS);
+                    if ((flags & FLAG_SILENCE_START) != 0 || idleKeepalive) {
                         if (!idle) {
                             idle = true;
                             idleSinceMs = lastRxMs;
@@ -667,8 +674,24 @@ public final class AudioBridgeService extends Service {
                 if (!running()) break;
 
                 long nowMs = SystemClock.elapsedRealtime();
+                long receiveGapMs = nowMs - lastRxMs;
+                int health = connected
+                        ? recovery.check(nowMs, receiveGapMs, idle || lastAudioRxMs == 0, wifiReleased)
+                        : IdleRecovery.WAIT;
+                if (health == IdleRecovery.PROBE) {
+                    Log.i(TAG, "Idle connection probe after " + receiveGapMs
+                            + " ms without a reply, Wi-Fi lock released=" + wifiReleased);
+                    if (wifiReleased) {
+                        service.main.post(new SetWifiLock(this, true));
+                        wifiReleased = false;
+                        keepWifiLockForSession = true;
+                    }
+                    probeHost();
+                }
                 if ((!connected && nowMs - connectStartMs >= CONNECT_TIMEOUT_MS)
-                        || (connected && nowMs - lastRxMs > CONN_TIMEOUT_MS)) {
+                        || health == IdleRecovery.LOST) {
+                    Log.i(TAG, connected ? "Host stopped replying for " + receiveGapMs + " ms"
+                            : "Timed out waiting for first reply");
                     requestStop(Stop.LOST);
                     break;
                 }
@@ -689,7 +712,10 @@ public final class AudioBridgeService extends Service {
                 }
 
                 /* Release low-latency WifiLock after prolonged silence to save phone battery. */
-                if (!wifiReleased && idle && idleSinceMs > 0 && (nowMs - idleSinceMs) >= WIFI_LOCK_RELEASE_MS) {
+                if (!keepWifiLockForSession && !wifiReleased && idle && idleSinceMs > 0
+                        && receiveGapMs < AUTO_IDLE_MS
+                        && (nowMs - idleSinceMs) >= WIFI_LOCK_RELEASE_MS) {
+                    Log.i(TAG, "Releasing Wi-Fi lock during healthy idle");
                     service.main.post(new SetWifiLock(this, false));
                     wifiReleased = true;
                 }
@@ -782,6 +808,12 @@ public final class AudioBridgeService extends Service {
 
         @Override
         void finished(String error) {
+            if ("Host disconnected".equals(error) || "Host unreachable".equals(error)
+                    || "Invalid PIN".equals(error) || "Connection lost".equals(error)) {
+                Log.i(TAG, "Session ended: " + error);
+            } else if (!error.isEmpty()) {
+                Log.w(TAG, "Session ended after a playback or network error");
+            }
             service.main.post(new Finish(this, error));
             try {
                 if (codec != null) codec.release();
