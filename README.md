@@ -23,17 +23,21 @@ Low-latency PipeWire-to-Android audio forwarder with **Wi-Fi (UDP + Opus + PIN a
 
 ## Features
 
-- **Interactive CLI Toolbox (`phone-audio`):** detached background streaming (`setsid`), `STANDBY`/`STREAMING` live state, live log viewer (`ctrl+c` returns to menu without dropping audio), safe `key=value` config (`~/.config/phone-audio-bridge/config`, `chmod 600`).
-- **Smart Auto-Switch & Instant Disconnect (v2.4):** laptop stays on internal speakers in `STANDBY [wifi]` until phone connects, switches automatically on `Connect`, restores speakers on `Disconnect` / timeout / USB unplug; stopping host sends `3× PAB_HOST_BYE` (`< 50 ms` phone disconnect) plus `PortUnreachableException`, `5 s` loss, and `6 s` handshake timeouts.
+- **Interactive CLI Toolbox (`phone-audio`):** detached background streaming, `STANDBY`/`STREAMING` live state, live log viewer (`ctrl+c` returns to menu without dropping audio), safe `key=value` config (`~/.config/phone-audio-bridge/config`, `chmod 600`).
+- **Smart Auto-Switch (v2.5)** keeps the current output in standby. Connect snapshots the current default and follows its streams. Disconnect honors a newer manual selection, otherwise restores the prior output. If that device disappears, the bridge looks for an internal speaker and requests a desktop notification. Streams already routed to another output such as HDMI stay there. Menu option 7 explicitly overrides this for all streams.
+- **Session lifecycle** uses numbered events, a private local socket and a fallback event hook. Android sends up to three BYEs before closing on user disconnect. Profile changes keep the subscription. Host shutdown sends three HOST_BYEs. If control packets are lost, the host expires the subscription six seconds after the last renewal.
+- **Upgrade from v2.4** requires exiting the old interactive menu with `0`, then reopening the updated CLI and restarting the session. Update the Android app too for phone-side disconnect fixes. `LEGACY` indicates an old running session. For `ROUTING FAILED`, check `phone-audio logs` and select a working output before retrying.
 - **Wireless Mode (UDP `:19850`, Opus `96–256 kbps`, 20 ms):** dedicated audio bitrate (`OPUS_SET_INBAND_FEC(0)` since `MediaCodec` ignores in-band FEC), `OPUS_RESET_STATE` on wake from silence, LAN discovery beacon on UDP `:19851`.
-- **LAN Security:** 6-digit PIN authentication (constant-time comparison on host, `PAB_DENY` on mismatch) + strict sender IP/port validation on Android.
+- **Trusted LAN only.** Use `phone-audio pin` to show the pairing PIN. The default is six digits. UDP source filtering and PIN checks do not encrypt the audio or the PIN.
 - **Efficiency & Silence Gating (DTX):** early-exit silence detection (skipped in standby), stops audio packets after 1.5 s silence (1 Hz keepalive), adaptive Android socket timeout (`250 ms` idle / `10 ms` active), `600 ms` auto-pause fallback, `WifiLock` released after 10 s idle, and quiet idle logs.
 - **Lightweight Android APK (`phone-audio.apk`, ~39 KB):** CLI-built (zero Gradle/AndroidX), adaptive *Matte Graphite* / *Warm Paper* UI, live stereo L/R meter with peak hold, quick Mute, auto-mute on headset unplug (`ACTION_AUDIO_BECOMING_NOISY`), UDP burst drain, sender-restart sequence recovery, `MulticastLock` discovery, and `mediaPlayback` Foreground Service.
-- **USB Mode (TCP `:19850` via ADB, Raw PCM 10 ms):** lossless fallback via `app_process` DEX (`~5 KB`).
+- **USB Mode (dynamic local TCP port via ADB, Raw PCM 10 ms):** PCM fallback via `app_process` DEX (`~5 KB`).
 
 ## Build
 
-Dependencies (Debian/Ubuntu/Mint): `gcc`, `pkg-config`, `libopus-dev`, `default-jdk-headless`, `google-android-build-tools-34.0.0-installer`, `google-android-platform-34-installer`, `adb`.
+Runtime requires Linux, Bash, Python 3.9+, PipeWire with pipewire-pulse, pw-record and pactl with JSON support. Desktop notifications use notify-send when available. USB also requires adb.
+
+Build dependencies (Debian/Ubuntu/Mint): `gcc`, `pkg-config`, `libopus-dev`, `default-jdk-headless`, `google-android-build-tools-34.0.0-installer`, `google-android-platform-34-installer`, `adb`.
 
 ```bash
 ./scripts/build.sh
@@ -71,4 +75,9 @@ sudo ufw allow from 192.168.1.0/24 to any port 19850 proto udp comment 'phone-au
 ```bash
 gcc -O2 -Wall -Wextra -Werror -std=c11 tests/test_framing.c -o build/test_framing && ./build/test_framing
 python3 tests/test_loopback.py
+python3 -B -m unittest discover -s tests -p test_cli.py
+javac --release 8 -d build/test-java android-app/src/com/phoneaudio/app/SessionWorker.java android-app/tests/SessionStopTest.java
+java -ea -cp build/test-java com.phoneaudio.app.SessionStopTest
+# Optional isolated audio graph with WirePlumber 0.5, pacat and dbus-run-session
+PAB_CYCLES=30 tests/test_pipewire.sh
 ```

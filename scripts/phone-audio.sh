@@ -3,6 +3,10 @@ set -euo pipefail
 
 SELF_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
 ROOT_DIR="$(cd "$(dirname "$SELF_PATH")/.." && pwd)"
+if [[ "${1:-}" == _on-event ]]; then
+    [[ $# == 4 && ( "$2" == connect || "$2" == disconnect ) ]] || exit 2
+    exec python3 -BS "$ROOT_DIR/scripts/routing.py" "$2" "$3" "$4"
+fi
 BUILD_DIR="$ROOT_DIR/build"
 SENDER_BIN="$BUILD_DIR/sender"
 DEX_FILE="$BUILD_DIR/receiver.dex"
@@ -130,43 +134,32 @@ get_lan_ip() {
         hostname -I 2>/dev/null | awk '{print $1}'
 }
 
-move_sink_inputs() {
-    local target="$1"
-    require_cmd pactl || return 0
-    while read -r id _; do
-        [[ "$id" =~ ^[0-9]+$ ]] || continue
-        pactl move-sink-input "$id" "$target" >/dev/null 2>&1 || true
-    done < <(pactl list short sink-inputs 2>/dev/null || true)
-}
-
 read_state() {
-    KV_mode=""
-    KV_prev_sink=""
-    KV_module_id=""
-    KV_pgid=""
-    KV_receiver_pid=""
-    KV_bitrate=""
-    KV_port=""
-    read_kv_file "$STATE_FILE" mode prev_sink module_id pgid receiver_pid bitrate port
-
+    KV_mode="" KV_pgid="" KV_bitrate="" KV_port="" KV_session="" KV_connected="" KV_routing=""
+    read_kv_file "$STATE_FILE" mode pgid bitrate port session connected routing
     ST_MODE="$KV_mode"
-    ST_PREV_SINK="$KV_prev_sink"
-    ST_MODULE_ID="$KV_module_id"
     ST_PGID="$KV_pgid"
-    ST_RECEIVER_PID="$KV_receiver_pid"
     ST_BITRATE="$KV_bitrate"
     ST_PORT="${KV_port:-$PORT}"
 }
 
 is_session_alive() {
     read_state
-    if [[ -n "$ST_PGID" && "$ST_PGID" =~ ^[0-9]+$ ]]; then
-        kill -0 -- "-$ST_PGID" 2>/dev/null && return 0
+    [[ "$ST_PGID" =~ ^[1-9][0-9]+$ ]] && kill -0 "$ST_PGID" 2>/dev/null
+}
+
+session_label() {
+    if [[ "$KV_routing" == failed ]]; then
+        echo "ROUTING FAILED [$ST_MODE]"
+    elif ! is_session_alive; then
+        echo STOPPED
+    elif [[ -z "$KV_session" ]]; then
+        echo "LEGACY [$ST_MODE] restart required"
+    elif [[ "$KV_connected" == 1 ]]; then
+        echo "STREAMING [$ST_MODE]"
+    else
+        echo "STANDBY [$ST_MODE]"
     fi
-    if [[ -f "$STATE_FILE" ]] && pgrep -f "$SENDER_BIN" >/dev/null 2>&1; then
-        return 0
-    fi
-    return 1
 }
 
 last_stream_line() {
@@ -175,205 +168,30 @@ last_stream_line() {
     fi
 }
 
-cleanup_stale_sinks() {
-    require_cmd pactl || return 0
-    while read -r mid mname margs; do
-        if [[ "$mname" == "module-null-sink" && "$margs" == *"sink_name=${SINK_NAME}"* ]]; then
-            pactl unload-module "$mid" >/dev/null 2>&1 || true
-        fi
-    done < <(pactl list short modules 2>/dev/null || true)
-}
-
 stop_session() {
-    read_state
-    if [[ -n "$ST_PGID" && "$ST_PGID" =~ ^[0-9]+$ ]]; then
-        kill -TERM -- "-$ST_PGID" 2>/dev/null || true
-        sleep 0.2
-        kill -KILL -- "-$ST_PGID" 2>/dev/null || true
-    else
-        pkill -TERM -f "$SENDER_BIN" 2>/dev/null || true
-        pkill -TERM -f "pw-record --raw --target $SINK_NAME" 2>/dev/null || true
-    fi
-    if [[ -n "$ST_RECEIVER_PID" && "$ST_RECEIVER_PID" =~ ^[0-9]+$ ]] && kill -0 "$ST_RECEIVER_PID" 2>/dev/null; then
-        kill "$ST_RECEIVER_PID" 2>/dev/null || true
-        wait "$ST_RECEIVER_PID" 2>/dev/null || true
-    fi
-    if require_cmd adb; then
-        adb forward --remove "tcp:${ST_PORT:-$PORT}" >/dev/null 2>&1 || true
-        adb shell pkill -f "com.phoneaudio.Receiver" >/dev/null 2>&1 || true
-    fi
-    if [[ -n "$ST_PREV_SINK" && "$ST_PREV_SINK" != "$SINK_NAME" ]] && require_cmd pactl; then
-        pactl set-default-sink "$ST_PREV_SINK" >/dev/null 2>&1 || true
-        move_sink_inputs "$ST_PREV_SINK"
-    else
-        local fallback_sink
-        fallback_sink="$(pactl list short sinks 2>/dev/null | awk -v s="$SINK_NAME" '$2 != s {print $2; exit}' || true)"
-        if [[ -n "$fallback_sink" ]]; then
-            pactl set-default-sink "$fallback_sink" >/dev/null 2>&1 || true
-            move_sink_inputs "$fallback_sink"
-        fi
-    fi
-    if [[ -n "$ST_MODULE_ID" && "$ST_MODULE_ID" =~ ^[0-9]+$ ]] && require_cmd pactl; then
-        pactl unload-module "$ST_MODULE_ID" >/dev/null 2>&1 || true
-    fi
-    cleanup_stale_sinks
-    rm -f "$STATE_FILE"
+    python3 -B "$ROOT_DIR/scripts/session.py" stop
 }
 
-setup_virtual_sink_standby() {
-    local prev_sink module_id
-    prev_sink="$(pactl get-default-sink 2>/dev/null || true)"
-    if [[ -z "$prev_sink" || "$prev_sink" == "$SINK_NAME" ]]; then
-        prev_sink="$(pactl list short sinks 2>/dev/null | awk -v s="$SINK_NAME" '$2 != s {print $2; exit}' || true)"
-    fi
-    cleanup_stale_sinks
-    module_id="$(pactl load-module module-null-sink "sink_name=$SINK_NAME" "sink_properties=device.description=PhoneAudio")"
-    SETUP_PREV_SINK="$prev_sink"
-    SETUP_MODULE_ID="$module_id"
-}
-
-cmd_on_event() {
-    local ev="${1:-}"
-    read_state
-    require_cmd pactl || return 0
-    case "$ev" in
-        connect)
-            if pactl list short sinks 2>/dev/null | awk '{print $2}' | grep -qx "$SINK_NAME"; then
-                pactl set-default-sink "$SINK_NAME" >/dev/null 2>&1 || true
-                move_sink_inputs "$SINK_NAME"
-            fi
-            ;;
-        disconnect)
-            local target="$ST_PREV_SINK"
-            if [[ -z "$target" || "$target" == "$SINK_NAME" ]]; then
-                target="$(pactl list short sinks 2>/dev/null | awk -v s="$SINK_NAME" '$2 != s {print $2; exit}' || true)"
-            fi
-            if [[ -n "$target" ]]; then
-                pactl set-default-sink "$target" >/dev/null 2>&1 || true
-                move_sink_inputs "$target"
-            fi
-            ;;
-    esac
-}
-
-setup_virtual_sink() {
-    setup_virtual_sink_standby
-    pactl set-default-sink "$SINK_NAME"
-    move_sink_inputs "$SINK_NAME"
-}
-
-write_state() {
-    ensure_private_dir "$STATE_DIR"
-    (
-        umask 077
-        cat > "$STATE_FILE" <<EOF
-mode=$1
-prev_sink=$2
-module_id=$3
-pgid=$4
-receiver_pid=$5
-bitrate=$6
-port=$7
-EOF
-    )
-}
-
-start_wifi_bg() {
-    for c in pw-record pactl setsid; do
+start_session() {
+    local mode="$1" dev="" rate="$BITRATE"
+    for c in python3 pw-record pactl; do
         require_cmd "$c" || { echo "error: missing $c" >&2; return 1; }
     done
-    [[ -x "$SENDER_BIN" ]] || { echo "error: missing $SENDER_BIN (run rebuild)" >&2; return 1; }
-
+    [[ -x "$SENDER_BIN" && -x "$SELF_PATH" ]] || { echo "missing sender or executable hook" >&2; return 1; }
+    if [[ "$mode" == usb ]]; then
+        dev="$(get_adb_device || true)"
+        [[ -n "$dev" && -s "$DEX_FILE" ]] || { echo "missing authorized device or receiver.dex" >&2; return 1; }
+        rate=1536000
+    fi
     ensure_private_dir "$STATE_DIR"
-    if is_session_alive || [[ -f "$STATE_FILE" ]]; then
-        stop_session
+    PA_PIN="$PIN" python3 -B "$ROOT_DIR/scripts/session.py" "$mode" "$rate" "$dev" || return 1
+    read_state
+    session_label
+    if [[ "$mode" == wifi ]]; then
+        echo "udp $(get_lan_ip || echo unknown):$PORT (discovery $DISCOVERY_PORT, opus $((rate / 1000))k)"
+        echo "Use phone-audio pin to show the pairing PIN."
     fi
-
-    setup_virtual_sink_standby
-    (umask 077; : > "$SENDER_LOG")
-
-    setsid env PA_PIN="$PIN" bash -c \
-        'pw-record --raw --target "$1" --properties "{ stream.capture.sink = true }" --rate 48000 --channels 2 --format s16 --latency 20ms - 2>>"$2" | exec "$3" -m wifi -H 0.0.0.0 -p "$4" -d "$5" -b "$6" -e "$7" >>"$2" 2>&1' \
-        _ "$SINK_NAME" "$SENDER_LOG" "$SENDER_BIN" "$PORT" "$DISCOVERY_PORT" "$BITRATE" "$SELF_PATH" \
-        </dev/null >/dev/null 2>&1 &
-    local pgid=$!
-
-    write_state wifi "$SETUP_PREV_SINK" "$SETUP_MODULE_ID" "$pgid" "" "$BITRATE" "$PORT"
-
-    sleep 0.25
-    if ! kill -0 -- "-$pgid" 2>/dev/null; then
-        echo "error: wifi sender exited early:" >&2
-        tail -n 20 "$SENDER_LOG" >&2 || true
-        stop_session
-        return 1
-    fi
-
-    local ip
-    ip="$(get_lan_ip || echo 'unknown')"
-    echo "standby wifi: udp ${ip}:${PORT} (discovery ${DISCOVERY_PORT}, opus $((BITRATE / 1000))k, pin=${PIN})"
-    echo "speakers stay active until phone connects | pgid=$pgid | log: $SENDER_LOG"
-}
-
-start_usb_bg() {
-    for c in pw-record pactl adb setsid; do
-        require_cmd "$c" || { echo "error: missing $c" >&2; return 1; }
-    done
-    [[ -x "$SENDER_BIN" && -s "$DEX_FILE" ]] || {
-        echo "error: missing build artifacts (run rebuild)" >&2
-        return 1
-    }
-
-    local dev
-    dev="$(get_adb_device || true)"
-    [[ -n "$dev" ]] || { echo "error: no authorized adb device" >&2; return 1; }
-
-    ensure_private_dir "$STATE_DIR"
-    if is_session_alive || [[ -f "$STATE_FILE" ]]; then
-        stop_session
-    fi
-
-    setup_virtual_sink
-    (umask 077; : > "$SENDER_LOG"; : > "$RECEIVER_LOG")
-
-    adb push "$DEX_FILE" "$REMOTE_DEX" >/dev/null
-    adb forward --remove "tcp:$PORT" >/dev/null 2>&1 || true
-    adb forward "tcp:$PORT" "localabstract:phoneaudio" >/dev/null
-
-    setsid adb shell "CLASSPATH=$REMOTE_DEX app_process / com.phoneaudio.Receiver" </dev/null >"$RECEIVER_LOG" 2>&1 &
-    local receiver_pid=$!
-
-    local ready=0
-    for _ in $(seq 1 30); do
-        if grep -q "PHONE_AUDIO_READY" "$RECEIVER_LOG" 2>/dev/null; then
-            ready=1
-            break
-        fi
-        if ! kill -0 "$receiver_pid" 2>/dev/null; then
-            echo "error: android receiver exited early:" >&2
-            cat "$RECEIVER_LOG" >&2 || true
-            write_state usb "$SETUP_PREV_SINK" "$SETUP_MODULE_ID" "" "$receiver_pid" 1536000 "$PORT"
-            stop_session
-            return 1
-        fi
-        sleep 0.1
-    done
-    if [[ "$ready" -ne 1 ]]; then
-        echo "error: timeout waiting for PHONE_AUDIO_READY" >&2
-        write_state usb "$SETUP_PREV_SINK" "$SETUP_MODULE_ID" "" "$receiver_pid" 1536000 "$PORT"
-        stop_session
-        return 1
-    fi
-
-    setsid bash -c \
-        'pw-record --raw --target "$1" --properties "{ stream.capture.sink = true }" --rate 48000 --channels 2 --format s16 --latency 10ms - 2>>"$2" | "$3" -m usb -H 127.0.0.1 -p "$4" >>"$2" 2>&1 || true; "$5" _on-event disconnect >/dev/null 2>&1 || true' \
-        _ "$SINK_NAME" "$SENDER_LOG" "$SENDER_BIN" "$PORT" "$SELF_PATH" \
-        </dev/null >/dev/null 2>&1 &
-    local pgid=$!
-
-    write_state usb "$SETUP_PREV_SINK" "$SETUP_MODULE_ID" "$pgid" "$receiver_pid" 1536000 "$PORT"
-
-    echo "started usb: tcp 127.0.0.1:${PORT} -> $dev (pcm 48k s16le 10ms)"
-    echo "background pgid=$pgid | log: $SENDER_LOG"
+    echo "pgid=$ST_PGID | log: $SENDER_LOG"
 }
 
 cmd_logs() {
@@ -415,19 +233,13 @@ cmd_status() {
     dev="$(get_adb_device || true)"
     sink="$(pactl get-default-sink 2>/dev/null || echo unknown)"
     read_state
-    if is_session_alive; then
-        mode_txt="${ST_MODE:-active}"
-        if [[ "$mode_txt" == "wifi" && "$sink" != "$SINK_NAME" ]]; then
-            state_txt="STANDBY [wifi]"
-        else
-            state_txt="STREAMING [$mode_txt]"
-        fi
-    else
-        state_txt="STOPPED"
-    fi
+    state_txt="$(session_label)"
     echo "state        : $state_txt"
-    echo "endpoint     : ${ip}:${PORT}/udp (discovery ${DISCOVERY_PORT}/udp)"
-    echo "pin          : $PIN"
+    if [[ "$ST_MODE" == usb ]]; then
+        echo "endpoint     : 127.0.0.1:${ST_PORT}/tcp"
+    else
+        echo "endpoint     : ${ip}:${PORT}/udp (discovery ${DISCOVERY_PORT}/udp)"
+    fi
     echo "sink         : $sink"
     echo "opus-bitrate : $((BITRATE / 1000)) kbps"
     echo "log-on-start : $([[ "$SHOW_LOG_ON_START" -eq 1 ]] && echo live || echo hidden)"
@@ -447,7 +259,7 @@ cmd_status() {
 cmd_doctor() {
     local ok=1
     echo "host checks:"
-    for c in pw-record pactl adb gcc javac d8 aapt2 zipalign apksigner keytool pkg-config setsid; do
+    for c in python3 pw-record pactl adb gcc javac d8 aapt2 zipalign apksigner keytool pkg-config setsid; do
         if require_cmd "$c"; then
             printf "  ok    %-10s %s\n" "$c" "$(command -v "$c")"
         else
@@ -487,7 +299,7 @@ cmd_doctor() {
     ip="$(get_lan_ip || echo unknown)"
     dev="$(get_adb_device || true)"
     printf "  lan   %s (udp %s, discovery %s)\n" "$ip" "$PORT" "$DISCOVERY_PORT"
-    printf "  pin   %s (config %s)\n" "$PIN" "$(stat -c '%a' "$CONFIG_FILE" 2>/dev/null || echo missing)"
+    printf "  config mode %s\n" "$(stat -c '%a' "$CONFIG_FILE" 2>/dev/null || echo missing)"
     printf "  adb   %s\n" "${dev:-none}"
     if require_cmd ufw; then
         local ufw_out
@@ -536,31 +348,19 @@ render_header() {
     log_txt="$([[ "$SHOW_LOG_ON_START" -eq 1 ]] && echo live || echo hidden)"
     read_state
 
-    if is_session_alive; then
-        if [[ "$ST_MODE" == "usb" ]]; then
-            state_badge="${C_GREEN}STREAMING${C_RST} [usb]"
-            endpoint_txt="127.0.0.1:${ST_PORT:-$PORT}/tcp"
-            codec_txt="pcm 48k s16le 10ms"
-        elif [[ "$sink" == "$SINK_NAME" ]]; then
-            state_badge="${C_GREEN}STREAMING${C_RST} [wifi]"
-            endpoint_txt="${ip}:${ST_PORT:-$PORT}/udp"
-            codec_txt="opus $((${ST_BITRATE:-$BITRATE} / 1000))k 20ms"
-        else
-            state_badge="${C_AMBER}STANDBY${C_RST} [wifi]"
-            endpoint_txt="${ip}:${ST_PORT:-$PORT}/udp"
-            codec_txt="opus $((${ST_BITRATE:-$BITRATE} / 1000))k 20ms"
-        fi
+    if is_session_alive && [[ "$ST_MODE" == usb ]]; then
+        endpoint_txt="127.0.0.1:${ST_PORT:-$PORT}/tcp"
+        codec_txt="pcm 48k s16le 10ms"
     else
-        state_badge="${C_DIM}STOPPED${C_RST}"
         endpoint_txt="${ip}:${PORT}/udp"
-        codec_txt="opus $((BITRATE / 1000))k 20ms"
+        codec_txt="opus $((${ST_BITRATE:-$BITRATE} / 1000))k 20ms"
     fi
-
+    state_badge="$(session_label)"
     [[ -t 1 ]] && clear || true
-    printf "%sphone-audio-bridge v2.4%s\n" "$C_BOLD" "$C_RST"
+    printf "%sphone-audio-bridge v2.5%s\n" "$C_BOLD" "$C_RST"
     printf "%s----------------------------------------------------%s\n" "$C_DIM" "$C_RST"
     printf "  %-12s %s\n" "state" "$state_badge"
-    printf "  %-12s %s  |  pin: %s%s%s\n" "endpoint" "$endpoint_txt" "$C_BOLD" "$PIN" "$C_RST"
+    printf "  %-12s %s\n" "endpoint" "$endpoint_txt"
     printf "  %-12s %s\n" "codec" "$codec_txt"
     printf "  %-12s %s\n" "sink" "$sink"
     printf "  %-12s %s  |  adb: %s\n" "log-on-start" "$log_txt" "${dev:-none}"
@@ -575,7 +375,7 @@ render_header() {
     printf "  [4] live log (ctrl+c returns)\n"
     printf "  [5] toggle log-on-start (%s)\n" "$log_txt"
     printf "  [6] set opus bitrate (%sk)\n" "$((BITRATE / 1000))"
-    printf "  [7] reroute active streams\n"
+    printf "  [7] force all streams to phone\n"
     printf "  [8] install apk (adb)\n"
     printf "  [9] doctor & firewall\n"
     printf "  [p] set / rotate pin\n"
@@ -629,22 +429,21 @@ cmd_menu() {
         echo ""
         case "$choice" in
             1)
-                if start_wifi_bg && [[ "$SHOW_LOG_ON_START" -eq 1 ]]; then
+                if "$SELF_PATH" wifi --bg && [[ "$SHOW_LOG_ON_START" -eq 1 ]]; then
                     cmd_logs
                 else
                     pause_prompt
                 fi
                 ;;
             2)
-                if start_usb_bg && [[ "$SHOW_LOG_ON_START" -eq 1 ]]; then
+                if "$SELF_PATH" usb --bg && [[ "$SHOW_LOG_ON_START" -eq 1 ]]; then
                     cmd_logs
                 else
                     pause_prompt
                 fi
                 ;;
             3)
-                stop_session
-                echo "stopped and restored sink."
+                if stop_session; then echo "stopped."; fi
                 pause_prompt
                 ;;
             4)
@@ -665,11 +464,12 @@ cmd_menu() {
                 pause_prompt
                 ;;
             7)
-                if is_session_alive; then
-                    move_sink_inputs "$SINK_NAME"
-                    echo "rerouted active sink inputs -> $SINK_NAME"
+                if is_session_alive && [[ "$KV_connected" == 1 ]]; then
+                    while read -r id _; do
+                        pactl move-sink-input "$id" "$SINK_NAME" || true
+                    done < <(pactl list short sink-inputs)
                 else
-                    echo "not running; start wifi or usb first."
+                    echo "no connected client"
                 fi
                 pause_prompt
                 ;;
@@ -686,7 +486,7 @@ cmd_menu() {
                 pause_prompt
                 ;;
             b|B)
-                cmd_rebuild || true
+                if cmd_rebuild; then exec "$SELF_PATH" menu; fi
                 pause_prompt
                 ;;
             r|R|"")
@@ -731,14 +531,14 @@ case "${1:-menu}" in
         ;;
     wifi|start)
         flag="${2:-}"
-        start_wifi_bg
+        start_session wifi
         if [[ "$flag" == "--fg" || ( "$flag" != "--bg" && "$SHOW_LOG_ON_START" -eq 1 ) ]]; then
             cmd_logs
         fi
         ;;
     usb)
         flag="${2:-}"
-        start_usb_bg
+        start_session usb
         if [[ "$flag" == "--fg" || ( "$flag" != "--bg" && "$SHOW_LOG_ON_START" -eq 1 ) ]]; then
             cmd_logs
         fi
@@ -764,9 +564,6 @@ case "${1:-menu}" in
         ;;
     install-cli)
         cmd_install_cli
-        ;;
-    _on-event)
-        cmd_on_event "${2:-}"
         ;;
     -h|--help|help)
         usage
