@@ -18,26 +18,24 @@ import android.media.MediaCodec;
 import android.media.MediaFormat;
 import android.net.wifi.WifiManager;
 import android.os.Build;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
+import com.phoneaudio.app.SessionWorker.Stop;
 import android.os.PowerManager;
 import android.os.SystemClock;
-import android.util.Log;
 
 import java.io.IOException;
 import java.net.DatagramPacket;
-import java.net.DatagramSocket;
-import java.net.InetAddress;
-import java.net.PortUnreachableException;
-import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import java.util.TreeMap;
-import java.util.concurrent.atomic.AtomicInteger;
 
 public final class AudioBridgeService extends Service {
     public static final String ACTION_START = "com.phoneaudio.app.START";
+    public static final String ACTION_PROFILE = "com.phoneaudio.app.PROFILE";
     public static final String ACTION_STOP = "com.phoneaudio.app.STOP";
     public static final String ACTION_TOGGLE_MUTE = "com.phoneaudio.app.TOGGLE_MUTE";
     public static final String EXTRA_HOST = "host";
@@ -45,7 +43,6 @@ public final class AudioBridgeService extends Service {
     public static final String EXTRA_SMOOTH = "smooth";
     public static final String EXTRA_PIN = "pin";
 
-    private static final String TAG = "PhoneAudioBridge";
     private static final String CHANNEL_ID = "phone_audio_channel";
     private static final int NOTIF_ID = 1001;
 
@@ -60,7 +57,6 @@ public final class AudioBridgeService extends Service {
     private static final int SAMPLE_RATE = 48000;
     private static final int CHANNELS = 2;
     private static final int FRAME_PCM_BYTES = 3840; /* 20 ms * 48 kHz * 2 ch * 2 B */
-    private static final long SUB_INTERVAL_MS = 2000L;
     private static final long CONNECT_TIMEOUT_MS = 6000L;
     private static final long CONN_TIMEOUT_MS = 5000L;
     private static final long AUTO_IDLE_MS = 600L;
@@ -70,7 +66,6 @@ public final class AudioBridgeService extends Service {
     private static final int TIMEOUT_DRAIN_MS = 1;
     private static final int MAX_BURST_DRAIN = 8;
 
-    private static final byte[] MSG_BYE = "PAB_BYE\n".getBytes(StandardCharsets.US_ASCII);
 
     public static final class Status {
         public final boolean running;
@@ -106,28 +101,28 @@ public final class AudioBridgeService extends Service {
 
     private static volatile Status sStatus = new Status(
             false, false, false, false, "", 19850, false, 0, 0, 0, 0.0, "");
-    private static volatile float sLevelL = 0f;
-    private static volatile float sLevelR = 0f;
+    private static final class Meters {
+        volatile float left;
+        volatile float right;
+    }
+    private static volatile Meters meters = new Meters();
 
     public static Status getSnapshot() {
         return sStatus;
     }
 
     public static float getLevelL() {
-        return sLevelL;
+        return meters.left;
     }
 
     public static float getLevelR() {
-        return sLevelR;
+        return meters.right;
     }
 
-    private final AtomicInteger sessionGen = new AtomicInteger(0);
-    private volatile int activeGen = 0;
-    private volatile DatagramSocket activeSocket = null;
-    private volatile boolean running = false;
-    private volatile boolean muted = false;
-    private volatile String lastNotifText = "";
-    private Thread workerThread;
+    // Only the main looper publishes status and changes shared service resources.
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private Playback active;
+    private String lastNotifText = "";
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
     private NoisyReceiver noisyReceiver;
@@ -142,10 +137,10 @@ public final class AudioBridgeService extends Service {
         @Override
         public void onReceive(Context context, Intent intent) {
             if (intent != null && AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(intent.getAction())) {
-                if (service.running && !service.muted) {
-                    service.muted = true;
-                    sLevelL = 0f;
-                    sLevelR = 0f;
+                if (service.active != null && !service.active.muted) {
+                    service.active.muted = true;
+                    meters.left = 0f;
+                    meters.right = 0f;
                     Status prev = sStatus;
                     sStatus = new Status(prev.running, prev.connected, prev.idle, true,
                             prev.host, prev.port, prev.smooth, prev.rxFrames, prev.lostFrames,
@@ -170,17 +165,27 @@ public final class AudioBridgeService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent == null || ACTION_STOP.equals(intent.getAction())) {
-            stopBridge();
+            stopBridge(Stop.USER);
             stopForeground(STOP_FOREGROUND_REMOVE);
-            stopSelf();
+            stopSelf(startId);
             return START_NOT_STICKY;
         }
 
-        if (ACTION_TOGGLE_MUTE.equals(intent.getAction())) {
-            muted = !muted;
+        if (ACTION_PROFILE.equals(intent.getAction()) || ACTION_TOGGLE_MUTE.equals(intent.getAction())) {
+            if (active == null) {
+                stopSelf(startId);
+                return START_NOT_STICKY;
+            }
+            active.startId = startId;
+            if (ACTION_PROFILE.equals(intent.getAction())) {
+                active.smooth = intent.getBooleanExtra(EXTRA_SMOOTH, false);
+                return START_NOT_STICKY;
+            }
+            boolean muted = !active.muted;
+            active.muted = muted;
             if (muted) {
-                sLevelL = 0f;
-                sLevelR = 0f;
+                meters.left = 0f;
+                meters.right = 0f;
             }
             Status prev = sStatus;
             sStatus = new Status(prev.running, prev.connected, prev.idle, muted,
@@ -208,11 +213,12 @@ public final class AudioBridgeService extends Service {
             }
             if (host == null || host.trim().isEmpty()) {
                 sStatus = new Status(false, false, false, false, "", port, smooth, 0, 0, 0, 0.0, "Host IP empty");
-                stopSelf();
+                stopSelf(startId);
                 return START_NOT_STICKY;
             }
             host = host.trim();
 
+            stopBridge(Stop.REPLACED);
             String initLabel = "Connecting to " + host + ":" + port;
             lastNotifText = initLabel;
             Notification notif = buildNotification(initLabel);
@@ -222,15 +228,19 @@ public final class AudioBridgeService extends Service {
                 startForeground(NOTIF_ID, notif);
             }
 
-            stopBridge();
-            startBridge(host, port, smooth, pin);
+            active = new Playback(this, host, port, smooth, pin, startId);
+            meters = active.meters;
+            acquireLocks();
+            registerNoisyReceiver();
+            sStatus = new Status(true, false, false, false, host, port, smooth, 0, 0, 0, 0.0, "");
+            new Thread(active, "AudioBridgeWorker").start();
         }
         return START_NOT_STICKY;
     }
 
     @Override
     public void onDestroy() {
-        stopBridge();
+        stopBridge(Stop.USER);
         super.onDestroy();
     }
 
@@ -271,7 +281,7 @@ public final class AudioBridgeService extends Service {
             return;
         }
         NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-        if (nm != null && running) {
+        if (nm != null && active != null) {
             lastNotifText = text;
             nm.notify(NOTIF_ID, buildNotification(text));
         }
@@ -336,73 +346,17 @@ public final class AudioBridgeService extends Service {
         }
     }
 
-    private static final class WorkerRunnable implements Runnable {
-        private final AudioBridgeService service;
-        private final int gen;
-        private final String host;
-        private final int port;
-        private final boolean smooth;
-        private final String pin;
-
-        WorkerRunnable(AudioBridgeService service, int gen, String host, int port,
-                       boolean smooth, String pin) {
-            this.service = service;
-            this.gen = gen;
-            this.host = host;
-            this.port = port;
-            this.smooth = smooth;
-            this.pin = pin;
-        }
-
-        @Override
-        public void run() {
-            service.runLoop(gen, host, port, smooth, pin);
-        }
-    }
-
-    private void startBridge(String host, int port, boolean smooth, String pin) {
-        int gen = sessionGen.incrementAndGet();
-        activeGen = gen;
-        running = true;
-        muted = false;
-        sLevelL = 0f;
-        sLevelR = 0f;
-        acquireLocks();
-        registerNoisyReceiver();
-        sStatus = new Status(true, false, false, false, host, port, smooth, 0, 0, 0, 0.0, "");
-        workerThread = new Thread(new WorkerRunnable(this, gen, host, port, smooth, pin), "AudioBridgeWorker");
-        workerThread.start();
-    }
-
-    private void stopBridge() {
-        activeGen = sessionGen.incrementAndGet();
-        running = false;
-        muted = false;
+    private void stopBridge(Stop reason) {
+        if (active == null) return;
+        active.requestStop(reason);
+        active = null;
         lastNotifText = "";
-        sLevelL = 0f;
-        sLevelR = 0f;
-        DatagramSocket sock = activeSocket;
-        activeSocket = null;
-        if (sock != null) {
-            sock.close();
-        }
+        meters = new Meters();
         unregisterNoisyReceiver();
-        Thread t = workerThread;
-        workerThread = null;
-        if (t != null) {
-            t.interrupt();
-            try {
-                t.join(1500);
-            } catch (InterruptedException ignored) {
-                Thread.currentThread().interrupt();
-            }
-        }
         releaseLocks();
         Status prev = sStatus;
-        if (prev.running) {
-            sStatus = new Status(false, false, false, false, prev.host, prev.port, prev.smooth,
-                    prev.rxFrames, prev.lostFrames, prev.droppedFrames, 0.0, prev.error);
-        }
+        sStatus = new Status(false, false, false, false, prev.host, prev.port, prev.smooth,
+                prev.rxFrames, prev.lostFrames, prev.droppedFrames, 0.0, prev.error);
     }
 
     private static float rmsToNormalized(double sumSq, int frames) {
@@ -420,10 +374,10 @@ public final class AudioBridgeService extends Service {
         return norm;
     }
 
-    private static void updateMeters(byte[] pcm, int length, boolean silence) {
+    private static void updateMeters(Meters meters, byte[] pcm, int length, boolean silence) {
         if (silence || length < 4) {
-            sLevelL = 0f;
-            sLevelR = 0f;
+            meters.left = 0f;
+            meters.right = 0f;
             return;
         }
         int frames = length / 4;
@@ -435,8 +389,8 @@ public final class AudioBridgeService extends Service {
             sumL += (double) l * (double) l;
             sumR += (double) r * (double) r;
         }
-        sLevelL = rmsToNormalized(sumL, frames);
-        sLevelR = rmsToNormalized(sumR, frames);
+        meters.left = rmsToNormalized(sumL, frames);
+        meters.right = rmsToNormalized(sumR, frames);
     }
 
     private static int readU16Le(byte[] b, int off) {
@@ -505,55 +459,99 @@ public final class AudioBridgeService extends Service {
                 .build();
     }
 
-    private void runLoop(int gen, String host, int port, boolean smooth, String pin) {
-        int targetFrames = smooth ? 4 : 2; /* ~80 ms vs ~40 ms */
-        int maxFrames = targetFrames + 3;
-        byte[] subMsg = (pin != null && !pin.isEmpty()
-                ? ("PAB_SUB " + pin + "\n") : "PAB_SUB\n").getBytes(StandardCharsets.US_ASCII);
+    private static final class Playback extends SessionWorker {
+        final AudioBridgeService service;
+        final Meters meters = new Meters();
+        volatile boolean muted;
+        int startId;
+        MediaCodec codec;
+        AudioTrack track;
+        long rxFrames;
+        long lostFrames;
+        long droppedFrames;
 
-        DatagramSocket socket = null;
-        MediaCodec codec = null;
-        AudioTrack track = null;
-        InetAddress serverAddr = null;
+        Playback(AudioBridgeService service, String host, int port, boolean smooth, String pin, int startId) {
+            super(host, port, smooth, pin);
+            this.service = service;
+            this.startId = startId;
+        }
 
-        long rxFrames = 0;
-        long lostFrames = 0;
-        long droppedFrames = 0;
-        long bytesWindow = 0;
-        long connectStartMs = SystemClock.elapsedRealtime();
-        long lastStatsMs = connectStartMs;
-        long lastSubMs = 0;
-        long lastRxMs = 0;
-        long lastAudioRxMs = 0;
-        long idleSinceMs = 0;
-        long expectedSeq = -1;
-        int curTimeoutMs = -1;
-        boolean connected = false;
-        boolean idle = false;
-        boolean paused = false;
-        boolean localMuted = false;
-        boolean primed = false;
-        boolean authDenied = false;
-        boolean hostBye = false;
-        boolean autoStop = false;
-        double kbps = 0.0;
-        String error = "";
+        private static final class SetWifiLock implements Runnable {
+            private final Playback session;
+            private final boolean held;
 
-        try {
-            serverAddr = InetAddress.getByName(host);
-            socket = new DatagramSocket();
-            socket.setReceiveBufferSize(65536);
-            /* Connect UDP socket so kernel filters source IP/port and reports ICMP PortUnreachable. */
-            socket.connect(serverAddr, port);
-            socket.setSoTimeout(TIMEOUT_ACTIVE_MS);
-            curTimeoutMs = TIMEOUT_ACTIVE_MS;
-            if (gen != activeGen) {
-                return;
+            SetWifiLock(Playback session, boolean held) {
+                this.session = session;
+                this.held = held;
             }
-            activeSocket = socket;
+
+            @Override public void run() {
+                AudioBridgeService service = session.service;
+                if (service.active != session) return;
+                if (held) service.acquireWifiLock();
+                else service.releaseWifiLock();
+            }
+        }
+
+        private static final class Publish implements Runnable {
+            private final Playback session;
+            private final Status snapshot;
+            private final String label;
+
+            Publish(Playback session, Status snapshot, String label) {
+                this.session = session;
+                this.snapshot = snapshot;
+                this.label = label;
+            }
+
+            @Override public void run() {
+                AudioBridgeService service = session.service;
+                if (service.active != session || snapshot.muted != session.muted || snapshot.smooth != session.smooth) return;
+                sStatus = snapshot;
+                service.updateNotification(label);
+            }
+        }
+
+        private static final class Finish implements Runnable {
+            private final Playback session;
+            private final String error;
+
+            Finish(Playback session, String error) {
+                this.session = session;
+                this.error = error;
+            }
+
+            @Override public void run() {
+                AudioBridgeService service = session.service;
+                if (service.active != session) return;
+                service.stopBridge(Stop.FAILURE);
+                sStatus = new Status(false, false, false, false, session.host, session.port, session.smooth,
+                        session.rxFrames, session.lostFrames, session.droppedFrames, 0.0, error);
+                service.stopForeground(STOP_FOREGROUND_REMOVE);
+                service.stopSelf(session.startId);
+            }
+        }
+
+        @Override
+        void stream() throws IOException {
+            long bytesWindow = 0;
+            long connectStartMs = SystemClock.elapsedRealtime();
+            long lastStatsMs = connectStartMs;
+            long lastRxMs = 0;
+            long lastAudioRxMs = 0;
+            long idleSinceMs = 0;
+            long expectedSeq = -1;
+            boolean idle = false;
+            boolean paused = false;
+            boolean localMuted = false;
+            boolean primed = false;
+            double kbps = 0.0;
+            boolean wifiReleased = false;
 
             codec = createOpusDecoder();
-            track = createAudioTrack(targetFrames);
+            // Reserve both profiles so switching never tears down the UDP subscription.
+            track = createAudioTrack(4);
+            int bufferFrames = -1;
             track.play();
 
             byte[] rxBuf = new byte[HEADER_BYTES + MAX_PAYLOAD];
@@ -563,69 +561,20 @@ public final class AudioBridgeService extends Service {
             TreeMap<Long, byte[]> jitter = new TreeMap<Long, byte[]>();
             long ptsUs = 0;
 
-            while (running && gen == activeGen) {
-                long nowMs = SystemClock.elapsedRealtime();
-                if (nowMs - lastSubMs >= SUB_INTERVAL_MS) {
-                    try {
-                        socket.send(new DatagramPacket(subMsg, subMsg.length));
-                    } catch (PortUnreachableException e) {
-                        error = connected ? "Host disconnected" : "Host unreachable";
-                        hostBye = true;
-                        autoStop = true;
-                        running = false;
-                        break;
-                    }
-                    lastSubMs = nowMs;
+            while (running()) {
+                int targetFrames = smooth ? 4 : 2;
+                int maxFrames = targetFrames + 3;
+                if (targetFrames != bufferFrames) {
+                    track.setBufferSizeInFrames(targetFrames * SAMPLE_RATE / 50);
+                    bufferFrames = targetFrames;
                 }
-
                 /* Adaptive timeout: 250 ms while idle (25x fewer CPU wakeups), 10 ms active, 1 ms drain. */
                 int firstWaitMs = (connected && idle) ? TIMEOUT_IDLE_MS : TIMEOUT_ACTIVE_MS;
-                for (int b = 0; b < MAX_BURST_DRAIN && running && gen == activeGen; b++) {
+                for (int b = 0; b < MAX_BURST_DRAIN && running(); b++) {
                     int wantTimeout = (b == 0) ? firstWaitMs : TIMEOUT_DRAIN_MS;
-                    if (curTimeoutMs != wantTimeout) {
-                        socket.setSoTimeout(wantTimeout);
-                        curTimeoutMs = wantTimeout;
-                    }
-                    try {
-                        pkt.setLength(rxBuf.length);
-                        socket.receive(pkt);
-                    } catch (PortUnreachableException e) {
-                        error = connected ? "Host disconnected" : "Host unreachable";
-                        hostBye = true;
-                        autoStop = true;
-                        running = false;
-                        break;
-                    } catch (SocketTimeoutException ignored) {
-                        break;
-                    }
-
-                    /* Strictly validate sender IP and port (defense-in-depth alongside socket.connect). */
-                    if (!serverAddr.equals(pkt.getAddress()) || pkt.getPort() != port) {
-                        continue;
-                    }
-
+                    if (!receive(pkt, wantTimeout)) break;
                     int len = pkt.getLength();
-                    if (len >= 12 && rxBuf[0] == 'P' && rxBuf[1] == 'A' && rxBuf[2] == 'B'
-                            && rxBuf[3] == '_' && rxBuf[4] == 'H' && rxBuf[5] == 'O'
-                            && rxBuf[6] == 'S' && rxBuf[7] == 'T' && rxBuf[8] == '_'
-                            && rxBuf[9] == 'B' && rxBuf[10] == 'Y' && rxBuf[11] == 'E') {
-                        error = "Host disconnected";
-                        hostBye = true;
-                        autoStop = true;
-                        running = false;
-                        break;
-                    }
-                    if (len >= 8 && rxBuf[0] == 'P' && rxBuf[1] == 'A' && rxBuf[2] == 'B'
-                            && rxBuf[3] == '_' && rxBuf[4] == 'D' && rxBuf[5] == 'E'
-                            && rxBuf[6] == 'N' && rxBuf[7] == 'Y') {
-                        error = "Invalid PIN";
-                        authDenied = true;
-                        autoStop = true;
-                        running = false;
-                        break;
-                    }
-                    if (len >= 7 && rxBuf[0] == 'P' && rxBuf[1] == 'A' && rxBuf[2] == 'B' && rxBuf[3] == '_') {
-                        connected = true;
+                    if (len == 8 && rxBuf[0] == 'P' && connected) {
                         lastRxMs = SystemClock.elapsedRealtime();
                         continue;
                     }
@@ -677,8 +626,8 @@ public final class AudioBridgeService extends Service {
                             idleSinceMs = lastRxMs;
                         }
                         primed = false;
-                        sLevelL = 0f;
-                        sLevelR = 0f;
+                        meters.left = 0f;
+                        meters.right = 0f;
                         jitter.clear();
                         if (!paused) {
                             track.pause();
@@ -691,7 +640,10 @@ public final class AudioBridgeService extends Service {
                         if (idle) {
                             idle = false;
                             idleSinceMs = 0;
-                            acquireWifiLock();
+                            if (wifiReleased) {
+                                service.main.post(new SetWifiLock(this, true));
+                                wifiReleased = false;
+                            }
                         }
                         lastAudioRxMs = lastRxMs;
                         if (paused && !muted) {
@@ -712,21 +664,12 @@ public final class AudioBridgeService extends Service {
                     }
                 }
 
-                if (authDenied || hostBye || autoStop || !running) {
-                    break;
-                }
+                if (!running()) break;
 
-                nowMs = SystemClock.elapsedRealtime();
-                if (!connected && (nowMs - connectStartMs) >= CONNECT_TIMEOUT_MS) {
-                    error = "Host unreachable";
-                    autoStop = true;
-                    running = false;
-                    break;
-                }
-                if (connected && (nowMs - lastRxMs) > CONN_TIMEOUT_MS) {
-                    error = "Connection lost";
-                    autoStop = true;
-                    running = false;
+                long nowMs = SystemClock.elapsedRealtime();
+                if ((!connected && nowMs - connectStartMs >= CONNECT_TIMEOUT_MS)
+                        || (connected && nowMs - lastRxMs > CONN_TIMEOUT_MS)) {
+                    requestStop(Stop.LOST);
                     break;
                 }
 
@@ -735,8 +678,8 @@ public final class AudioBridgeService extends Service {
                     idle = true;
                     idleSinceMs = nowMs;
                     primed = false;
-                    sLevelL = 0f;
-                    sLevelR = 0f;
+                    meters.left = 0f;
+                    meters.right = 0f;
                     jitter.clear();
                     if (!paused) {
                         track.pause();
@@ -746,8 +689,9 @@ public final class AudioBridgeService extends Service {
                 }
 
                 /* Release low-latency WifiLock after prolonged silence to save phone battery. */
-                if (idle && idleSinceMs > 0 && (nowMs - idleSinceMs) >= WIFI_LOCK_RELEASE_MS) {
-                    releaseWifiLock();
+                if (!wifiReleased && idle && idleSinceMs > 0 && (nowMs - idleSinceMs) >= WIFI_LOCK_RELEASE_MS) {
+                    service.main.post(new SetWifiLock(this, false));
+                    wifiReleased = true;
                 }
 
                 if (!primed && jitter.size() >= targetFrames) {
@@ -777,8 +721,8 @@ public final class AudioBridgeService extends Service {
                 if (wantMute != localMuted) {
                     localMuted = wantMute;
                     if (localMuted) {
-                        sLevelL = 0f;
-                        sLevelR = 0f;
+                        meters.left = 0f;
+                        meters.right = 0f;
                         if (!paused) {
                             track.pause();
                             track.flush();
@@ -802,10 +746,10 @@ public final class AudioBridgeService extends Service {
                         }
                         outBuf.position(info.offset);
                         outBuf.get(pcmBuf, 0, info.size);
-                        updateMeters(pcmBuf, info.size, localMuted);
+                        updateMeters(meters, pcmBuf, info.size, localMuted);
                         if (!localMuted) {
                             int off = 0;
-                            while (off < info.size && running && !idle && !muted) {
+                            while (off < info.size && running() && !idle && !muted) {
                                 int w = track.write(pcmBuf, off, info.size - off);
                                 if (w <= 0) {
                                     break;
@@ -824,63 +768,25 @@ public final class AudioBridgeService extends Service {
                     bytesWindow = 0;
                     lastStatsMs = nowMs;
 
-                    sStatus = new Status(true, connected, idle, localMuted, host, port, smooth,
+                    Status snapshot = new Status(true, connected, idle, localMuted, host, port, smooth,
                             rxFrames, lostFrames, droppedFrames, kbps, "");
 
                     String stateLabel = !connected ? ("Waiting for " + host)
                             : localMuted ? ("Muted · " + host)
                             : idle ? "Idle · silence"
                             : ("Streaming · " + host + (smooth ? " (Smooth)" : " (Low latency)"));
-                    updateNotification(stateLabel);
+                    service.main.post(new Publish(this, snapshot, stateLabel));
                 }
             }
-        } catch (Exception e) {
-            if (gen == activeGen && running) {
-                error = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
-                autoStop = true;
-                Log.e(TAG, "Bridge error", e);
-            }
-        } finally {
-            if (activeSocket == socket) {
-                activeSocket = null;
-            }
-            if (socket != null && serverAddr != null && !authDenied && !hostBye && !socket.isClosed()) {
-                try {
-                    socket.send(new DatagramPacket(MSG_BYE, MSG_BYE.length));
-                } catch (IOException ignored) {
-                }
-            }
-            if (socket != null) {
-                socket.close();
-            }
-            if (codec != null) {
-                try {
-                    codec.stop();
-                } catch (RuntimeException ignored) {
-                }
-                codec.release();
-            }
-            if (track != null) {
-                try {
-                    track.stop();
-                } catch (RuntimeException ignored) {
-                }
-                track.release();
-            }
-            if (gen == activeGen) {
-                running = false;
-                muted = false;
-                lastNotifText = "";
-                sLevelL = 0f;
-                sLevelR = 0f;
-                unregisterNoisyReceiver();
-                releaseLocks();
-                sStatus = new Status(false, false, false, false, host, port, smooth,
-                        rxFrames, lostFrames, droppedFrames, 0.0, error);
-                if (autoStop) {
-                    stopForeground(STOP_FOREGROUND_REMOVE);
-                    stopSelf();
-                }
+        }
+
+        @Override
+        void finished(String error) {
+            service.main.post(new Finish(this, error));
+            try {
+                if (codec != null) codec.release();
+            } finally {
+                if (track != null) track.release();
             }
         }
     }

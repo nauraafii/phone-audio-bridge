@@ -263,7 +263,10 @@ public final class MainActivity extends Activity {
             activity.prefs.edit().putBoolean(KEY_SMOOTH, smooth).apply();
             AudioBridgeService.Status st = AudioBridgeService.getSnapshot();
             if (st.running && !st.host.isEmpty()) {
-                activity.connectTo(st.host, st.port, smooth);
+                Intent intent = new Intent(activity, AudioBridgeService.class);
+                intent.setAction(AudioBridgeService.ACTION_PROFILE);
+                intent.putExtra(AudioBridgeService.EXTRA_SMOOTH, smooth);
+                activity.startService(intent);
             } else {
                 activity.renderStatus();
             }
