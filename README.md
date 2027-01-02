@@ -35,6 +35,10 @@ Low-latency PipeWire-to-Android audio forwarder with **Wi-Fi (UDP + Opus + PIN a
 - **USB Mode (dynamic local TCP port via ADB, Raw PCM 10 ms):** PCM fallback via `app_process` DEX (`~5 KB`) with `THREAD_PRIORITY_URGENT_AUDIO` and `ERROR_DEAD_OBJECT` output-route recovery.
 - **OEM Wi-Fi note:** On devices such as Samsung SM-A075F (MediaTek MT6631, Android 17), `CMD_SET_SUSPEND_OPT_ENABLED screen=off` forces ~4× 240–327 ms DTIM sleep cycles right as the screen turns off even under 200 pps DSCP EF traffic, and `wifi_suspend_optimizations_enabled=0` is ignored by mainline Wi-Fi. Use **Safe · 360ms**, disable **Intelligent Wi-Fi → Wi-Fi power saving mode** / **Switch to better Wi-Fi networks**, or switch to **USB mode** for guaranteed zero-stutter transitions.
 
+## Windows (experimental)
+
+A Windows Wi-Fi host is under development; see [its build and usage guide](host/windows/README.md) and [the Windows plan](docs/windows-plan.md). Wi-Fi and USB have not yet been validated on physical Windows or Android devices.
+
 ## Build
 
 Runtime requires Linux, Bash, Python 3.9+, PipeWire with pipewire-pulse, pw-record and pactl with JSON support. Desktop notifications use notify-send when available. USB also requires adb.
